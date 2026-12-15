@@ -1,6 +1,6 @@
 'use strict';
 const path = require('node:path');
-const { GatewayIntentBits, MessageFlags } = require('discord.js');
+const { ChannelType, GatewayIntentBits, MessageFlags } = require('discord.js');
 const { ID, initialConfig, parseApplication } = require('./application');
 const { command, createPanel } = require('./panel');
 
@@ -35,6 +35,9 @@ function createShield({ client, options, decryptLegacy }) {
       try { store.prune(); } catch { console.warn('盾构缓存清理失败。'); }
     }, 3600000);
     timer.unref();
+    guild.channels?.fetch?.(store.config.source).then(ch => {
+      if (ch?.type === ChannelType.PrivateThread && !ch.archived && !ch.joined) return ch.join?.();
+    }).catch(() => {});
     queue.wake();
   }
 

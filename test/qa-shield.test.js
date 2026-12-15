@@ -174,12 +174,12 @@ test('panel is ephemeral, scoped to operator and rechecks module access on every
   assert.equal(store.config.auto,true);
   const current=await interact(owner);
   const autoId=panel=>panel.components[0].components[2].components[0].custom_id.replace(/tasks$/, 'auto');
-  assert.match((await interact(owner,autoId(opened))).content,/无权/);
+  assert.match((await interact(owner,autoId(opened))).content,/已失效/);
   assert.equal(store.config.auto,true);
   await interact(owner,autoId(current));
   assert.equal(store.config.auto,false);
   store.configure({trusted:[]});
-  assert.match((await interact(userId,'qa:'+userId+':home')).content,/无权/);
+  assert.match((await interact(userId,'qa:'+userId+':000000000000:home')).content,/无权/);
   assert.match((await interact(owner,null,userId)).content,/无权/);
 });
 test('large attachments split into self-contained reports',()=>{
@@ -358,4 +358,137 @@ test('when the parent index misses threads, scoped search includes only its acti
   assert.equal(job.state,'done');
   assert.deepEqual(queries,[[parentId],[active,archived],[active,archived]]);
   assert.equal(store.records(job)[0].channelId,archived);
+});
+
+test('panel session survives bot restart via SQLite while invalidating superseded panels', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-session-'));
+  const opts = { defaults, directory, guildId: gid };
+  let store = openStore(opts);
+  t.after(() => {
+    store?.close();
+    fs.unlinkSync(path.join(directory, gid + '.sqlite'));
+    fs.rmdirSync(directory);
+  });
+  const makeInteract = s => {
+    const p = createPanel({ store: s, guild, owner, search: { status: () => '' }, queue: {} });
+    return async (id, action) => {
+      let response;
+      const send = async payload => { response = payload; };
+      await p.handle({ guildId: gid, user: { id }, commandName: '盾构', isChatInputCommand: () => !action,
+        customId: action, reply: send, editReply: send, deferUpdate: async () => {} });
+      return response;
+    };
+  };
+  let interact = makeInteract(store);
+  const first = await interact(owner);
+  const autoId = panel => panel.components[0].components[2].components[0].custom_id.replace(/tasks$/, 'auto');
+  store.close();
+  // Simulate Bot process restart reopening the SQLite store.
+  store = openStore(opts);
+  interact = makeInteract(store);
+  assert.equal(store.config.auto, true);
+  await interact(owner, autoId(first));
+  assert.equal(store.config.auto, false);
+});
+
+test('sub-thread source and private sub-thread review validate membership, skip nested threads, and unarchive on edit', async t => {
+  const sourceThreadId = '140000000000000001', reviewThreadId = '140000000000000002', parentTextId = '140000000000000003';
+  const botId = '100000000000000099';
+  const store = openStore({ defaults: { ...defaults, source: sourceThreadId, review: reviewThreadId }, directory: ':memory:', guildId: gid });
+  t.after(store.close);
+  const everyone = {};
+  const publicPerms = () => ({ has: perm => perm !== 'ManageThreads' });
+  const sent = [], edits = [];
+  let archived = true, applicantInReview = false;
+  const sourceThread = {
+    id: sourceThreadId, parentId: parentTextId, guildId: gid, type: ChannelType.PublicThread,
+    isThread: () => true, permissionsFor: publicPerms,
+    messages: { fetch: async () => ({ ...card(), channelId: sourceThreadId, startThread: async () => { throw new Error('must not nest thread'); } }) },
+  };
+  const reviewThread = {
+    id: reviewThreadId, parentId: parentTextId, guildId: gid, type: ChannelType.PrivateThread,
+    get archived() { return archived; }, locked: false, isThread: () => true, permissionsFor: publicPerms,
+    setArchived: async next => { archived = next; },
+    members: {
+      fetch: async ({ member }) => {
+        if (member === botId || member === owner || (member === userId && applicantInReview)) return { id: member };
+        throw Object.assign(new Error('Unknown Member'), { status: 404, code: 10007 });
+      },
+    },
+    send: async payload => { archived = false; sent.push(payload); return { id: '5555' }; },
+    messages: { edit: async (id, payload) => { assert.equal(archived, false); edits.push(payload); } },
+  };
+  const parentText = { id: parentTextId, guildId: gid, type: ChannelType.GuildText, permissionsFor: publicPerms };
+  const g = {
+    ...guild,
+    members: { me: { id: botId, user: { id: botId } }, fetch: async ({ user }) => ({ id: user, user: { id: user } }) },
+    roles: { ...guild.roles, everyone },
+    channels: {
+      cache: new Map(defaults.channels.map(id => [id, { id, guildId: gid, type: ChannelType.GuildForum }])),
+      fetch: async id => {
+        if (id === sourceThreadId) return sourceThread;
+        if (id === reviewThreadId) return reviewThread;
+        if (id === parentTextId) return parentText;
+        return { id, guildId: gid, type: ChannelType.GuildForum, permissionsFor: publicPerms };
+      },
+    },
+  };
+  const delivery = createDelivery(g, store);
+  const search = { page: async () => ({ messages: [] }) };
+  const queue = createQueue({ store, guild: g, owner, search, delivery });
+  const threadApp = parseApplication({ ...card(), channelId: sourceThreadId }, store.config, g);
+  assert.equal(threadApp.userId, userId);
+
+  // Block if applicant is a member of the private review thread.
+  applicantInReview = true;
+  const blocked = queue.manual(userId, owner);
+  await queue.idle();
+  assert.equal(blocked.state, 'failed');
+  assert.match(blocked.notice, /申请人不可查看/);
+
+  // Succeed when applicant is not in the private review thread, even under a public parent channel.
+  applicantInReview = false;
+  const job = await queue.accept(threadApp);
+  await queue.idle();
+  assert.equal(job.state, 'done');
+  assert.equal(job.postChannelId, reviewThreadId);
+  assert.equal(sent.length, 1);
+  assert.ok(edits.length >= 1);
+
+  // Re-archive thread and verify decision update unarchives before editing.
+  archived = true;
+  await queue.accept({ ...threadApp, decision: '已通过' });
+  assert.equal(archived, false);
+  assert.match(edits.at(-1).content, /已通过/);
+
+  // Verify panel settings picker, test-check modal, and detail post link with sub-threads.
+  const panel = createPanel({ store, guild: g, owner, search: { status: () => '' }, queue });
+  let replyPayload;
+  const callPanel = async (customId, extra = {}) => {
+    await panel.handle({
+      guildId: gid, user: { id: owner }, commandName: '盾构',
+      isChatInputCommand: () => !customId, customId,
+      reply: async p => { replyPayload = p; }, editReply: async p => { replyPayload = p; },
+      deferUpdate: async () => {}, ...extra,
+    });
+    return replyPayload;
+  };
+  const home = await callPanel();
+  const token = home.components[0].components[2].components[0].custom_id.split(':')[2];
+  const pfx = `qa:${owner}:${token}:`;
+  const settingsView = await callPanel(pfx + 'settings');
+  const sourcePicker = settingsView.components[0].components[1].components[0];
+  assert.ok(sourcePicker.channel_types.includes(ChannelType.PublicThread));
+  assert.ok(sourcePicker.channel_types.includes(ChannelType.PrivateThread));
+
+  const checked = await callPanel(pfx + 'check', {
+    fields: { getTextInputValue: () => `https://discord.com/channels/${gid}/${sourceThreadId}/${messageId}` },
+  });
+  assert.match(JSON.stringify(checked), /识别成功 · abcd1234ef56/);
+
+  // Same-thread source & review links directly to the thread instead of messageId.
+  await callPanel(pfx + 'source', { values: [reviewThreadId] });
+  assert.equal(store.config.source, reviewThreadId);
+  const detailView = await callPanel(pfx + 'detail:' + job.id);
+  assert.match(JSON.stringify(detailView), new RegExp(`${gid}/${reviewThreadId}/5555`));
 });

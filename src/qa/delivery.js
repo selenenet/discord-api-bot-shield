@@ -7,33 +7,80 @@ const { parseApplication } = require('./application');
 
 const noMentions = { parse: [], repliedUser: false };
 const read = ['ViewChannel', 'ReadMessageHistory'];
+const destinations = [ChannelType.GuildText, ChannelType.PublicThread, ChannelType.PrivateThread, ChannelType.AnnouncementThread];
 class Notice extends Error {}
 function requireAccess(channel, member, permissions) {
   if (!channel?.permissionsFor(member)?.has(permissions)) {
     throw new Notice('缺少频道访问、历史读取或投递权限，请核对设置。');
   }
 }
-async function resolveChannels(guild, job, actor) {
-  const load = async id => {
-    const channel = await guild.channels.fetch(id, {force:true});
-    if (!channel || channel.guildId !== guild.id) throw new Notice('找不到本服务器内配置的频道。');
-    requireAccess(channel, guild.members.me, read);
-    if (actor) requireAccess(channel, actor, read);
-    return channel;
-  };
-  const target = await load(job.review);
-  if (target.type !== ChannelType.GuildText || target.permissionsFor(guild.roles.everyone)?.has('ViewChannel') !== false) {
-    throw new Notice('审核区须为不对全员开放的文字频道。');
+// discord.js permissionsFor() on a private thread returns the parent's
+// permissions. Actual visibility also depends on membership or ManageThreads.
+async function privateAccess(thread, member) {
+  const permissions = thread.permissionsFor(member);
+  if (!permissions) throw new Notice('无法核实私密子区权限。');
+  if (!permissions.has('ViewChannel')) return false;
+  if (permissions.has('ManageThreads')) return true;
+  const id = member?.id ?? member?.user?.id;
+  if (!id) throw new Notice('无法核实私密子区成员。');
+  try {
+    const result = await thread.members.fetch({member:id, force:true, cache:false});
+    if (result?.id !== id) throw new Notice('无法核实私密子区成员。');
+    return true;
+  } catch (error) {
+    if (error.status === 404 && error.code === 10007) return false;
+    throw new Notice('无法核实私密子区成员，请检查 Bot 的访问权限。');
   }
+}
+
+async function loadChannel(guild, id, actor) {
+  const channel = await guild.channels.fetch(id, {force:true});
+  if (!channel || channel.guildId !== guild.id) throw new Notice('找不到本服务器内配置的频道。');
+  if (channel.isThread?.()) {
+    const parent = await guild.channels.fetch(channel.parentId, {force:true});
+    if (!parent || parent.guildId !== guild.id) throw new Notice('无法核对子区的父频道。');
+  }
+  for (const member of actor ? [guild.members.me, actor] : [guild.members.me]) {
+    requireAccess(channel, member, read);
+    if (channel.type === ChannelType.PrivateThread && !await privateAccess(channel, member)) {
+      throw new Notice('Bot 和操作者需要有权访问指定私密子区。');
+    }
+  }
+  return channel;
+}
+
+async function loadDestination(guild, id, actor, review = false) {
+  const target = await loadChannel(guild, id, actor);
+  if (!destinations.includes(target.type)) throw new Notice('请选择文字频道或具体子区，论坛请填写帖子 ID。');
+  if (!review) {
+    if (target.type === ChannelType.PrivateThread && !target.archived && !target.joined && target.join) {
+      await target.join().catch(() => {});
+    }
+    return target;
+  }
+  if (target.type !== ChannelType.PrivateThread && target.permissionsFor(guild.roles.everyone)?.has('ViewChannel') !== false) {
+    throw new Notice('审核区不能对全员开放，公开子区的父频道也须限制访问。');
+  }
+  if (target.isThread?.() && target.locked) {
+    throw new Notice('审核子区已锁定，请先解锁子区。');
+  }
+  requireAccess(target, guild.members.me, ['AttachFiles', target.isThread?.() ? 'SendMessagesInThreads' : 'SendMessages']);
+  return target;
+}
+
+async function resolveChannels(guild, job, actor) {
+  const target = await loadDestination(guild, job.review, actor, true);
   const applicant = await guild.members.fetch({user:job.userId, force:true});
-  if (applicant.user.bot || target.permissionsFor(applicant)?.has('ViewChannel') !== false) {
+  const visible = target.type === ChannelType.PrivateThread ? await privateAccess(target, applicant)
+    : target.permissionsFor(applicant)?.has('ViewChannel') !== false;
+  if (applicant.user.bot || visible) {
     throw new Notice('请选择普通成员，并确保申请人不可查看审核区。');
   }
-  const thread = job.messageId && job.review === job.source;
-  requireAccess(target, guild.members.me, ['AttachFiles', 'SendMessages',
-    ...(thread ? ['CreatePublicThreads', 'SendMessagesInThreads'] : [])]);
+  if (!target.isThread?.() && job.messageId && job.review === job.source) {
+    requireAccess(target, guild.members.me, ['CreatePublicThreads', 'SendMessagesInThreads']);
+  }
   for (const { channelId } of job.scopes) {
-    const channel = await load(channelId);
+    const channel = await loadChannel(guild, channelId, actor);
     if (![ChannelType.GuildText, ChannelType.GuildForum, ChannelType.GuildAnnouncement].includes(channel.type)) {
       throw new Notice('答疑区仅支持文字、公告或论坛父频道。');
     }
@@ -71,7 +118,7 @@ function createDelivery(guild, store) {
   async function destination(job, actor, collecting = false) {
     const target = await resolveChannels(guild, job, actor);
     if (!job.messageId) return target;
-    const source = job.source === job.review ? target : await guild.channels.fetch(job.source);
+    const source = job.source === job.review ? target : await loadDestination(guild, job.source, actor);
     const message = await source.messages.fetch({message: job.messageId, force: true, cache: false});
     if (collecting) {
       const app = parseApplication(message, store.config, guild);
@@ -83,7 +130,7 @@ function createDelivery(guild, store) {
         throw new Notice('原申请已结束，停止自动采集。');
       }
     }
-    if (job.review !== job.source) return target;
+    if (job.review !== job.source || target.isThread?.()) return target;
     const thread = message.hasThread
       ? await guild.channels.fetch(job.messageId, {force:true})
       : await message.startThread({ name: '答疑盾构 · ' + job.applicationId });
@@ -96,10 +143,12 @@ function createDelivery(guild, store) {
   async function write(job, target, index, content, files) {
     const payload = { content, allowedMentions: noMentions, ...(files ? { files, attachments: [] } : {}) };
     if (job.posts[index]) {
+      if (target.isThread?.() && target.archived && target.setArchived) await target.setArchived(false);
       await target.messages.edit(job.posts[index], payload);
     } else {
       const nonce = createHash('sha256').update(job.id + ':' + index).digest('hex').slice(0, 24);
       const post = await target.send({ ...payload, nonce, enforceNonce: true });
+      job.postChannelId = target.id;
       job.posts[index] = post.id;
       store.save(job);
     }
@@ -132,4 +181,4 @@ function createDelivery(guild, store) {
   return { begin, publish, update };
 }
 
-module.exports = { Notice, createDelivery, labels, resolveChannels, splitReports, summary };
+module.exports = { Notice, createDelivery, destinations, labels, loadDestination, resolveChannels, splitReports, summary };

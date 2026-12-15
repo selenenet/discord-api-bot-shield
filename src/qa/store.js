@@ -53,12 +53,15 @@ function initialize(db, defaults, decryptLegacy) {
     'CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, data TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, updated INTEGER, data TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS records (job TEXT REFERENCES jobs(id) ON DELETE CASCADE, mid TEXT, data TEXT NOT NULL, PRIMARY KEY(job,mid))',
+    'CREATE TABLE IF NOT EXISTS sessions (uid TEXT PRIMARY KEY, token TEXT NOT NULL, updated INTEGER NOT NULL)',
   ].join(';'));
   migrateLegacy(db, decryptLegacy);
   const row = db.prepare('SELECT data FROM settings WHERE id=1').get();
   const config = { ...structuredClone(defaults), ...(row ? JSON.parse(row.data) : {}), parliament:defaults.parliament };
   const put = db.prepare('INSERT INTO jobs VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET updated=excluded.updated,data=excluded.data');
   const insert = db.prepare('INSERT OR IGNORE INTO records VALUES (?,?,?)');
+  const getSession = db.prepare('SELECT token FROM sessions WHERE uid=?');
+  const putSession = db.prepare('INSERT OR REPLACE INTO sessions VALUES (?,?,?)');
   const jobs = db.prepare('SELECT data FROM jobs ORDER BY rowid').all().map(r => JSON.parse(r.data));
   function save(job) {
     job.updated = Date.now();
@@ -106,16 +109,23 @@ function initialize(db, defaults, decryptLegacy) {
     }
   }
   function prune() {
+    const cutoff = Date.now() - RETENTION;
     for (let i = jobs.length - 1; i >= 0; i--) {
       const job = jobs[i];
-      if (['queued','running'].includes(job.state) || job.updated > Date.now() - RETENTION) continue;
+      if (['queued','running'].includes(job.state) || job.updated > cutoff) continue;
       db.prepare('DELETE FROM jobs WHERE id=?').run(job.id);
       jobs.splice(i, 1);
     }
+    db.prepare('DELETE FROM sessions WHERE updated<=?').run(cutoff);
   }
   function records(job) {
     return db.prepare('SELECT data FROM records WHERE job=? ORDER BY length(mid),mid').all(job.id).map(r => JSON.parse(r.data));
   }
-  return { jobs, config, configure, save, savePage, records, prune, close: () => db.close() };
+  return {
+    jobs, config, configure, save, savePage, records, prune,
+    session: uid => getSession.get(uid)?.token,
+    setSession: (uid, token) => putSession.run(uid, token, Date.now()),
+    close: () => db.close(),
+  };
 }
 module.exports = { openStore };
