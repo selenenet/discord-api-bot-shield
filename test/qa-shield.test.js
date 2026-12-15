@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
 const { MessageFlags, ChannelType, GatewayIntentBits } = require('discord.js');
 const { setup, command } = require('../src/qa');
 const { initialConfig, parseApplication } = require('../src/qa/application');
@@ -38,7 +39,7 @@ const card = (status='🕓 投票中') => ({
 });
 const app = parseApplication(card(),defaults,guild);
 function memory(t) {
-  const store = openStore({defaults,directory:':memory:',guildId:gid,seal:JSON.stringify,open:JSON.parse});
+  const store = openStore({defaults,directory:':memory:',guildId:gid});
   t.after(store.close);
   return store;
 }
@@ -63,7 +64,7 @@ test('opt in, single command and structured application parsing', () => {
   assert.equal(parseApplication(duplicate,defaults,guild),undefined);
   assert.equal(parseApplication(card(),{...defaults,role:owner},guild),undefined);
 });
-test('pending message -> one thread, short pages, encrypted-store interface, report and incremental refresh', async t => {
+test('pending message -> one thread, short pages, plaintext cache, report and incremental refresh', async t => {
   const store = memory(t);
   const edits = [], sent = [], starts = [], calls = [];
   const everyone = {};
@@ -191,9 +192,72 @@ test('large attachments split into self-contained reports',()=>{
   for (const part of parts) assert.ok(part.length <= limit && part.toString().includes('</html>'));
 });
 
+test('SQLite writes plaintext JSON and converts legacy rows atomically across batches', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(),'qa-upgrade-'));
+  const file = path.join(directory, gid + '.sqlite');
+  const opts = {defaults, directory, guildId:gid};
+  let store, db;
+  t.after(() => {
+    db?.close();
+    store?.close();
+    fs.unlinkSync(file);
+    fs.rmdirSync(directory);
+  });
+  const job = {id:'test', userId, scopes:[{channelId:defaults.channels[0]}], index:0, count:0, state:'running'};
+  store = openStore(opts);
+  store.configure({auto:false});
+  store.save(job);
+  const ids = Array.from({length:251},(_,n)=>String(1500000000000000000n-BigInt(n)));
+  for (let i=0; i<ids.length; i+=25) {
+    store.savePage(job, ids.slice(i,i+25).map(id=>hit(id)), defaults.channels[0]);
+  }
+  store.close();
+  store = null;
+  db = new DatabaseSync(file);
+  assert.equal(JSON.parse(db.prepare('SELECT data FROM settings').get().data).auto, false);
+  assert.equal(JSON.parse(db.prepare('SELECT data FROM jobs').get().data).count, 251);
+  assert.equal(JSON.parse(db.prepare('SELECT data FROM records WHERE mid=?').get(ids[0]).data).content, 'test ' + ids[0]);
+  // Simulate a version-zero store with opaque envelopes and a bad final row.
+  const tables = ['settings','jobs','records'];
+  db.exec('BEGIN; PRAGMA user_version=0');
+  for (const table of tables) {
+    const update = db.prepare(`UPDATE ${table} SET data=? WHERE rowid=?`);
+    for (const row of db.prepare(`SELECT rowid AS rid,data FROM ${table}`).all()) {
+      update.run(JSON.stringify({format:'discord-api-bot-encrypted-json', ciphertext:Buffer.from(row.data).toString('base64')}),row.rid);
+    }
+  }
+  db.exec('COMMIT');
+  db.close();
+  db = null;
+  let calls = 0;
+  const decryptLegacy = envelope => {
+    calls++;
+    if (calls === 253) throw new Error('invalid legacy key');
+    return {encrypted:true, value:JSON.parse(Buffer.from(envelope.ciphertext,'base64').toString())};
+  };
+  assert.throws(()=>openStore({...opts,decryptLegacy}),/invalid legacy key/);
+  db = new DatabaseSync(file);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version,0);
+  for (const table of tables) {
+    assert.equal(db.prepare(`SELECT count(*) AS n FROM ${table} WHERE json_extract(data,'$.ciphertext') IS NULL`).get().n,0);
+  }
+  db.close();
+  db = null;
+  store = openStore({...opts,decryptLegacy});
+  assert.equal(calls,506);
+  assert.equal(store.config.auto,false);
+  assert.equal(store.jobs[0].scopes[0].before,ids.at(-1));
+  store.savePage(store.jobs[0],[hit(ids.at(-1)),hit('1499999999999999000')],defaults.channels[0]);
+  store.close();
+  store = openStore(opts);
+  assert.equal(store.jobs[0].count,252);
+  assert.equal(store.records(job).length,252);
+  assert.equal(store.records(job)[0].content,'test 1499999999999999000');
+});
+
 test('SQLite recovery resumes the last committed page and prunes expired messages with the job', async t=>{
   const directory = fs.mkdtempSync(path.join(os.tmpdir(),'qa-recovery-'));
-  const opts={defaults,directory,guildId:gid,seal:JSON.stringify,open:JSON.parse};
+  const opts={defaults,directory,guildId:gid};
   const first=openStore(opts);
   first.configure({channels:[defaults.channels[0]]});
   const started=Promise.withResolvers();

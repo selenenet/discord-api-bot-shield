@@ -13,7 +13,7 @@ function setup(env) {
     intents:[GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent] };
 }
 
-function createShield({ client, options, seal, open }) {
+function createShield({ client, options, decryptLegacy }) {
   const { guildId, owner, directory } = options;
   let store, queue, panel, timer;
   let pending = Promise.resolve();
@@ -21,13 +21,11 @@ function createShield({ client, options, seal, open }) {
   function start() {
     const guild = client.guilds.cache.get(guildId);
     if (!guild) throw new Error('盾构服务器不可用');
-    // Refuse to start if the platform storage key is missing or invalid.
-    open(seal({ guildId }));
     const { openStore } = require('./store');
     const { createSearch } = require('./search');
     const { createDelivery } = require('./delivery');
     const { createQueue } = require('./queue');
-    store = openStore({ directory, guildId, seal, open, defaults:options.defaults });
+    store = openStore({ directory, guildId, defaults:options.defaults, decryptLegacy });
     store.prune();
     const search = createSearch({ client });
     const delivery = createDelivery(guild, store);

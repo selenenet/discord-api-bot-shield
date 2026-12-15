@@ -1,30 +1,72 @@
 'use strict';
 const { DatabaseSync } = require('node:sqlite');
-const { mkdirSync } = require('node:fs');
+const { mkdirSync, chmodSync } = require('node:fs');
 const path = require('node:path');
 
 const RETENTION = 30 * 86400000;
-function openStore({ directory, guildId, seal, open, defaults }) {
+// Early builds stored encrypted JSON envelopes. Convert once, in bounded
+// batches, and commit the schema version together with all three tables.
+function migrateLegacy(db, decryptLegacy) {
+  if (db.prepare('PRAGMA user_version').get().user_version !== 0) return;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const table of ['settings', 'jobs', 'records']) {
+      const select = db.prepare(`SELECT rowid AS rid, data FROM ${table}
+        WHERE rowid > ? AND json_extract(data, '$.format') = 'discord-api-bot-encrypted-json'
+        ORDER BY rowid LIMIT 250`);
+      const update = db.prepare(`UPDATE ${table} SET data=? WHERE rowid=?`);
+      let cursor = 0;
+      for (;;) {
+        const batch = select.all(cursor);
+        if (!batch.length) break;
+        for (const {rid, data} of batch) {
+          const decoded = decryptLegacy?.(JSON.parse(data));
+          if (!decoded?.encrypted) throw new Error('Cannot decode legacy shield cache');
+          update.run(JSON.stringify(decoded.value), rid);
+          cursor = rid;
+        }
+      }
+    }
+    db.exec('PRAGMA user_version=1; COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function openStore({ directory, guildId, defaults, decryptLegacy }) {
   if (directory !== ':memory:') mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const db = new DatabaseSync(directory === ':memory:' ? directory : path.join(directory, guildId + '.sqlite'));
+  const file = directory === ':memory:' ? directory : path.join(directory, guildId + '.sqlite');
+  const db = new DatabaseSync(file);
+  try {
+    if (file !== ':memory:' && process.platform !== 'win32') chmodSync(file, 0o600);
+    return initialize(db, defaults, decryptLegacy);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+function initialize(db, defaults, decryptLegacy) {
   db.exec([
     'PRAGMA journal_mode=WAL', 'PRAGMA busy_timeout=5000', 'PRAGMA secure_delete=ON',
     'CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, data TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, updated INTEGER, data TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS records (job TEXT REFERENCES jobs(id) ON DELETE CASCADE, mid TEXT, data TEXT NOT NULL, PRIMARY KEY(job,mid))',
   ].join(';'));
+  migrateLegacy(db, decryptLegacy);
   const row = db.prepare('SELECT data FROM settings WHERE id=1').get();
-  const config = { ...structuredClone(defaults), ...(row ? open(row.data) : {}), parliament:defaults.parliament };
+  const config = { ...structuredClone(defaults), ...(row ? JSON.parse(row.data) : {}), parliament:defaults.parliament };
   const put = db.prepare('INSERT INTO jobs VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET updated=excluded.updated,data=excluded.data');
   const insert = db.prepare('INSERT OR IGNORE INTO records VALUES (?,?,?)');
-  const jobs = db.prepare('SELECT data FROM jobs ORDER BY rowid').all().map(r => open(r.data));
+  const jobs = db.prepare('SELECT data FROM jobs ORDER BY rowid').all().map(r => JSON.parse(r.data));
   function save(job) {
     job.updated = Date.now();
-    put.run(job.id, job.updated, seal(job));
+    put.run(job.id, job.updated, JSON.stringify(job));
   }
   function configure(delta) {
     const data = { ...config, ...delta };
-    db.prepare('INSERT OR REPLACE INTO settings VALUES (1,?)').run(seal(data));
+    db.prepare('INSERT OR REPLACE INTO settings VALUES (1,?)').run(JSON.stringify(data));
     Object.assign(config, data);
   }
   function savePage(job, page, parentId, { total, supplement = false } = {}) {
@@ -38,7 +80,7 @@ function openStore({ directory, guildId, seal, open, defaults }) {
         const item = { id: m.id, channelId: m.channel_id, parentId,
           content: m.content || '', files: (m.attachments || []).map(f => f.filename),
           replyId: ref && (!ref.channel_id || ref.channel_id === m.channel_id) ? ref.message_id : null };
-        next.count += insert.run(job.id, m.id, seal(item)).changes;
+        next.count += insert.run(job.id, m.id, JSON.stringify(item)).changes;
         if (!scope.newest || BigInt(m.id) > BigInt(scope.newest)) scope.newest = m.id;
       }
       // Explicit thread checks must never advance the parent search cursor.
@@ -72,7 +114,7 @@ function openStore({ directory, guildId, seal, open, defaults }) {
     }
   }
   function records(job) {
-    return db.prepare('SELECT data FROM records WHERE job=? ORDER BY length(mid),mid').all(job.id).map(r => open(r.data));
+    return db.prepare('SELECT data FROM records WHERE job=? ORDER BY length(mid),mid').all(job.id).map(r => JSON.parse(r.data));
   }
   return { jobs, config, configure, save, savePage, records, prune, close: () => db.close() };
 }

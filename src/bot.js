@@ -3524,7 +3524,7 @@ const client = new Client({
   partials: [Partials.Channel, Partials.Message, Partials.Reaction, Partials.User],
 });
 const shield = shieldOptions && isManagedGuild(shieldOptions.guildId) && shieldModule.createShield({
-  client, options:shieldOptions, seal:encryptJson, open:data => decryptJson(JSON.parse(data)).value,
+  client, options:shieldOptions, decryptLegacy:decryptJson,
 });
 if (shield) {
   client.on('messageCreate', message => shield.receive('create', message));
@@ -3797,7 +3797,7 @@ client.once('clientReady', async () => {
   }
   schedulePersistedManagementDeleteConfirmations();
   if (shield) {
-    try { shield.start(); } catch { console.error('盾构未启动，请检查服务器、存储目录和加密密钥。'); }
+    try { shield.start(); } catch { console.error('盾构未启动，请检查服务器和存储目录。升级旧缓存时还需原存储密钥。'); }
   }
   middleApplications.start();
   nicknamePanel.start();
