@@ -38,6 +38,8 @@ const observedMiddleRemovals = new WeakSet();
 const { createMiddleApplications, configurationCommand: middleApplicationCommand } = require('./middle-applications');
 const { createNicknamePanel, nicknameCommand } = require('./nickname-panel');
 const { createPurgePanel, purgeCommand } = require('./purge-panel');
+const shieldModule = require('./qa');
+const shieldOptions = shieldModule.setup(process.env);
 const { createScheduledPunishments, scheduledPunishmentCommands } = require('./scheduled-punishments');
 const { createPolls, pollCommand, pollPanelCommand } = require('./polls');
 const DISCORD_RPG_ENABLED=process.env.DISCORD_RPG_ENABLED!=='0';
@@ -362,7 +364,9 @@ async function registerCommands() {
   }
   if (guildIds.length) {
     for (const guildId of guildIds) {
-      const guildBody = DISCORD_RPG_ENABLED&&rpgGuildIds().includes(guildId) ? [...body, ...rpgCommands().map(c => c.toJSON())] : body;
+      const guildBody = [...body];
+      if (DISCORD_RPG_ENABLED && rpgGuildIds().includes(guildId)) guildBody.push(...rpgCommands().map(c => c.toJSON()));
+      if (guildId === shieldOptions?.guildId) guildBody.push(shieldModule.command.toJSON());
       if (new Set(guildBody.map(c => (c.type || 1) + ':' + c.name)).size !== guildBody.length) throw new Error('重复的应用指令名称。');
       const route = Routes.applicationGuildCommands(process.env.DISCORD_CLIENT_ID, guildId);
       if (keepGuildCommands) {
@@ -375,6 +379,10 @@ async function registerCommands() {
   } else {
     await rest.put(Routes.applicationCommands(process.env.DISCORD_CLIENT_ID), { body });
     console.log(`Registered ${commands.length} commands globally.`);
+  }
+  if (shieldOptions && !guildIds.includes(shieldOptions.guildId) && isManagedGuild(shieldOptions.guildId)) {
+    await syncGuildCommands(rest, Routes.applicationGuildCommands(process.env.DISCORD_CLIENT_ID, shieldOptions.guildId),
+      [shieldModule.command.toJSON()]);
   }
 }
 
@@ -3511,9 +3519,17 @@ async function applyPermissionViolationPolicy(guild, entry, changedProtectedPerm
 
 const client = new Client({
   ...discordCacheOptions(Options, () => client.user?.id),
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildMessageReactions, GatewayIntentBits.GuildModeration],
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildMessageReactions, GatewayIntentBits.GuildModeration,
+    ...(shieldOptions?.intents || [])],
   partials: [Partials.Channel, Partials.Message, Partials.Reaction, Partials.User],
 });
+const shield = shieldOptions && isManagedGuild(shieldOptions.guildId) && shieldModule.createShield({
+  client, options:shieldOptions, seal:encryptJson, open:data => decryptJson(JSON.parse(data)).value,
+});
+if (shield) {
+  client.on('messageCreate', message => shield.receive('create', message));
+  client.on('messageUpdate', (_, message) => shield.receive('update', message));
+}
 const middleLifecycle = createLifecycle({client, managedGuilds, settingsFor, save:saveGuildData, run:runGuildManagement, retire:retireMiddleTerm.bind(null,{wasRemoved: term => observedMiddleRemovals.has(term),saveGuildData,announceManagementChange,companionRoleIdsForMember,formatTenure,logFailure}), logFailure});
 const middleLifecyclePanel = createLifecyclePanel({settingsFor, permitted:isConfiguredSeniorManagementMember, save:saveGuildData, run:runGuildManagement, wake:middleLifecycle.wake});
 const middleApplications = createMiddleApplications({
@@ -3780,6 +3796,9 @@ client.once('clientReady', async () => {
     return;
   }
   schedulePersistedManagementDeleteConfirmations();
+  if (shield) {
+    try { shield.start(); } catch { console.error('盾构未启动，请检查服务器、存储目录和加密密钥。'); }
+  }
   middleApplications.start();
   nicknamePanel.start();
   await purgePanel.start().catch((error) => logFailure('冲水任务恢复状态保存失败；未自动执行删除。', error));
@@ -4271,6 +4290,7 @@ client.on('interactionCreate', async (interaction) => {
     return;
   }
   console.log(`收到 Discord 交互：${interaction.isChatInputCommand() ? `/${interaction.commandName}` : interaction.isContextMenuCommand() ? `右键/${interaction.commandName}` : interaction.isButton() ? '按钮' : interaction.isModalSubmit() ? '表单' : interaction.isStringSelectMenu() || interaction.isRoleSelectMenu() || interaction.isChannelSelectMenu() ? '菜单' : '交互'}（交互 ID ${interaction.id}，PID ${process.pid}）`);
+  if (shield && await shield.handle(interaction)) return;
   if (interaction.customId?.startsWith('mrenew:') && await middleLifecycle.handle(interaction)) return;
   if (interaction.customId?.startsWith('ml') && await middleLifecyclePanel.handle(interaction)) return;
   if (await rpg.handle(interaction)) return;
@@ -6114,7 +6134,7 @@ async function shutdown() {
   let deadline;
   try {
     await Promise.race([
-      Promise.all([rpg.drain(), scheduledPunishments.drain(), runGuildManagement.drain()]),
+      Promise.all([rpg.drain(), scheduledPunishments.drain(), runGuildManagement.drain(), shield && shield.stop()]),
       new Promise((_, reject) => { deadline = setTimeout(() => reject(Error('关闭等待超时，将在重启后核对待办。')), 25000); }),
     ]);
     if (rpgDatabase) await rpgDatabase.close();

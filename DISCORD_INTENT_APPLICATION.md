@@ -6,7 +6,7 @@ Use this material only if the Developer Portal says this application needs revie
 
 **Server Members Intent (Guild Members).**
 
-Do not request Message Content or Presence for this bot. The current code does not enable either intent and does not need them for its features.
+This template covers the default deployment with QA_ENABLED=0. If using the optional [盾构 module](docs/qa-shield.md), update all statements and screenshots below to disclose Message Content access, the configured gateways and handling of applicant records. Presence remains disabled.
 
 ## Use case and necessity
 
