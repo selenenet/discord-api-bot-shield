@@ -10,7 +10,7 @@ function initialConfig(env) {
     throw new Error('请配置盾构申请 Bot、申请区、审核区和 1 至 10 个答疑父频道 ID。');
   }
   return { source, review, parliament, channels, role:'', roleName:'类脑自研答疑AI',
-    trusted:[], reviewers:[], auto:true };
+    trusted:[], reviewers:[], auto:env.QA_AUTO_COLLECT === undefined || env.QA_AUTO_COLLECT === '1' };
 }
 
 // Parse only the structured fields. A free-form reason may mention arbitrary people.

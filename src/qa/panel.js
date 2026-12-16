@@ -1,7 +1,7 @@
 'use strict';
 const { SlashCommandBuilder, MessageFlags, ComponentType: C } = require('discord.js');
 const { ID, access, parseApplication } = require('./application');
-const { Notice, destinations, labels, loadDestination } = require('./delivery');
+const { Notice, destinations, labels, loadAnswerChannel, loadDestination } = require('./delivery');
 const { busy } = require('./queue');
 const { randomBytes } = require('node:crypto');
 
@@ -9,10 +9,19 @@ const command = new SlashCommandBuilder().setName('盾构').setDescription('打�
 const channels = ids => ids.map(id => '<#' + id + '>').join('、');
 const time = job => '<t:' + Math.floor(job.created / 1000) + ':R>';
 const privateReply = content => ({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
-const admin = new Set(['settings', 'auto', 'source', 'review', 'channels', 'role', 'rights', 'trust', 'untrust', 'reviewers', 'test', 'check']);
+const admin = new Set(['settings', 'auto', 'source', 'review', 'channels', 'role', 'rights', 'trust', 'untrust', 'reviewers', 'test', 'check', 'probe', 'address', 'saveaddress']);
+
+function channelIdFrom(value, guildId) {
+  const input = value.trim();
+  if (ID.test(input)) return input;
+  const link = /^https:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/channels\/(\d+)\/(\d+)(?:\/\d+)?\/?$/.exec(input);
+  if (link && link[1] === guildId && ID.test(link[2])) return link[2];
+  throw new Notice('请填写本服频道或子区的 ID、频道链接或消息链接。');
+}
 
 function createPanel({ guild, owner, store, queue, search }) {
   const { config, jobs } = store;
+  let probing = false;
   const fallback = new Map();
   const getSession = uid => store.session ? store.session(uid) : fallback.get(uid);
   const setSession = (uid, token) => store.setSession ? store.setSession(uid, token) : fallback.set(uid, token);
@@ -45,6 +54,13 @@ function createPanel({ guild, owner, store, queue, search }) {
     const set = button('settings', '系统设置');
     let title = '答疑盾构', text = '', rows = [], notice = '';
     try {
+      if (action === 'address') {
+        await i.showModal({ custom_id:prefix + 'saveaddress', title:'填写频道或子区', components:[
+          row({ type:C.TextInput, custom_id:'source', label:'申请区 ID 或链接（留空保持原值）', style:1, required:false, max_length:160 }),
+          row({ type:C.TextInput, custom_id:'review', label:'审核区 ID 或链接（留空保持原值）', style:1, required:false, max_length:160 }),
+        ] });
+        return true;
+      }
       if (action === 'test') {
         await i.showModal({ custom_id:prefix + 'check', title:'测试申请识别', components:[
           row({ type:C.TextInput, custom_id:'link', label:'申请消息链接', style:1, required:true, max_length:160 }),
@@ -60,6 +76,21 @@ function createPanel({ guild, owner, store, queue, search }) {
       if (values.some(id => !ID.test(id) && action !== 'choose')) throw new Notice('选项已失效。');
       const resolveActor = () => guild.members?.fetch ? guild.members.fetch({ user, force: true }) : Promise.resolve(i.member);
       let view = action;
+      let probeResult;
+      if (action === 'probe') {
+        if (probing || jobs.some(busy)) throw new Notice('请等当前采集或连接测试结束后再试。');
+        probing = true;
+        try {
+          const channelId = config.channels[0];
+          await loadAnswerChannel(guild, channelId, await resolveActor());
+          if (session !== getSession(user) || channelId !== config.channels[0]) throw new Notice('面板或答疑区已变化，请重新打开。');
+          probeResult = await search.probe({guildId:guild.id, userId:user, channelId});
+          notice = '已测试 <#' + channelId + '>。空页表示接口已响应，但没有检索到你的记录。';
+          view = 'gateways';
+        } finally {
+          probing = false;
+        }
+      }
       if (action === 'check') {
         const url = i.fields.getTextInputValue('link').trim();
         const parsed = /^https:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/channels\/(\d+)\/(\d+)\/(\d+)\/?$/.exec(url);
@@ -72,17 +103,34 @@ function createPanel({ guild, owner, store, queue, search }) {
           '未匹配，请核对消息来源、申请身份组、状态和消息内容权限。';
         view = 'settings';
       }
-      if (['source','review','channels','role'].includes(action)) {
+      if (['source','review','channels','role','saveaddress'].includes(action)) {
         if (jobs.some(busy)) throw new Notice('请等正在采集和排队的任务结束后再修改范围。');
-        if (!value) throw new Notice('请选择本服务器的频道或身份组。');
+        if (!value && action !== 'saveaddress') throw new Notice('请选择本服务器的频道或身份组。');
+        const delta = {};
         if (action === 'role') {
           if (!guild.roles.cache.has(value)) throw new Notice('请选择本服务器的频道或身份组。');
+          delta.role = value;
         } else if (action === 'channels') {
-          if (values.some(id => !guild.channels.cache.has(id))) throw new Notice('请选择本服务器的频道或身份组。');
+          const actor = await resolveActor();
+          for (const id of values) await loadAnswerChannel(guild, id, actor);
+          delta.channels = values;
         } else {
-          await loadDestination(guild, value, await resolveActor(), action === 'review');
+          if (action === 'saveaddress') {
+            for (const key of ['source','review']) {
+              const input = i.fields.getTextInputValue(key).trim();
+              if (input) delta[key] = channelIdFrom(input, guild.id);
+            }
+            if (!Object.keys(delta).length) throw new Notice('请至少填写一个频道或子区。');
+          } else delta[action] = value;
+          const actor = await resolveActor();
+          if (delta.review) await loadDestination(guild, delta.review, actor, true);
+          if (delta.source) await loadDestination(guild, delta.source, actor);
         }
-        store.configure({ [action]: action === 'channels' ? values : value });
+        // Discord lookups can outlive this session or overlap a newly queued application.
+        if (session !== getSession(user) || access(config, owner, i) !== 3 || jobs.some(busy)) {
+          throw new Notice('面板或任务状态已变化，未保存设置。请刷新后重试。');
+        }
+        store.configure(delta);
         view = 'settings';
       }
       if (action === 'auto') {
@@ -127,7 +175,7 @@ function createPanel({ guild, owner, store, queue, search }) {
             picker(C.ChannelSelect, 'review', '选择私密审核区（频道或子区）', {channel_types:destinations}),
             picker(C.ChannelSelect, 'channels', '替换答疑区，可多选', {max_values:10, channel_types:[0,5,15]}),
             picker(C.RoleSelect, 'role', '指定申请身份组'),
-            row(button('auto', config.auto ? '暂停自动采集' : '开启自动采集'), button('test','测试识别'), button('rights','权限管理'), back),
+            row(button('auto', config.auto ? '暂停自动采集' : '开启自动采集'), button('address','填写频道 ID'), button('test','测试识别'), button('rights','权限管理'), back),
           ];
           break;
         case 'rights':
@@ -141,8 +189,9 @@ function createPanel({ guild, owner, store, queue, search }) {
           break;
         case 'gateways':
           title = '网关状态';
-          text = search.status() + '\n仅显示已配置来源及请求结果，凭据由服务端管理。';
-          rows = [row(button('gateways','刷新'), back)];
+          text = (probeResult ?? search.status()) + '\n凭据由服务端管理。';
+          if (rank === 3) text += '\n测试连接会让每个已配置来源查询你在 <#' + config.channels[0] + '> 的一条发言，不保存、不投递。';
+          rows = [row(...(rank === 3 ? [button('probe','测试连接',1)] : []), button('gateways','刷新'), back)];
           break;
         case 'tasks':
         case 'history': {

@@ -20,6 +20,8 @@ const env = {QA_ENABLED:'1', QA_GUILD_ID:gid, QA_OWNER_ID:owner, QA_APPLICATION_
 const defaults = initialConfig(env);
 test('deployment-specific source and channels are mandatory and review defaults to source', () => {
   assert.equal(defaults.review, defaults.source);
+  assert.equal(initialConfig({...env,QA_AUTO_COLLECT:'0'}).auto,false);
+  assert.equal(initialConfig({...env,QA_AUTO_COLLECT:'1'}).auto,true);
   assert.equal(setup({...env, QA_REVIEW_CHANNEL_ID:gid}).defaults.review, gid);
   for (const key of ['QA_SOURCE_CHANNEL_ID','QA_APPLICATION_BOT_ID','QA_CHANNEL_IDS']) {
     assert.throws(()=>setup({...env,[key]:''}));
@@ -182,6 +184,39 @@ test('panel is ephemeral, scoped to operator and rechecks module access on every
   assert.match((await interact(userId,'qa:'+userId+':000000000000:home')).content,/无权/);
   assert.match((await interact(owner,null,userId)).content,/无权/);
 });
+test('only the owner can test connections, using their own ID and a readable configured channel', async t => {
+  const store = memory(t);
+  store.configure({ trusted:[userId] });
+  let readable = true;
+  const g = {...guild,channels:{fetch:async id=>({guildId:gid, id, type:ChannelType.GuildText,
+    permissionsFor:()=>({has:()=>readable})})}};
+  const calls = [];
+  const panel = createPanel({store,guild:g,owner,queue:{},search:{
+    status:()=>'', probe:async input=>{calls.push(input);return '自测成功';},
+  }});
+  async function click(id, action) {
+    let response;
+    const send = async payload=>{response=JSON.stringify(payload);};
+    await panel.handle({guildId:gid,user:{id},commandName:'盾构',isChatInputCommand:()=>!action,
+      customId:action && 'qa:'+id+':'+store.session(id)+':'+action, reply:send,editReply:send,
+      deferUpdate:async()=>{},values:[userId]});
+    return response;
+  }
+  await click(userId);
+  assert.doesNotMatch(await click(userId,'gateways'),/测试连接/);
+  assert.match(await click(userId,'probe'),/无权/);
+  await click(owner);
+  assert.match(await click(owner,'gateways'),/测试连接/);
+  readable=false;
+  assert.match(await click(owner,'probe'),/缺少频道访问/);
+  readable=true;
+  assert.match(await click(owner,'probe'),/自测成功/);
+  g.channels.fetch=async()=>{throw Object.assign(new Error(),{code:'GuildChannelUnowned'});};
+  assert.match(await click(owner,'probe'),/请在系统设置选择本服频道/);
+  assert.deepEqual(calls,[{guildId:gid,userId:owner,channelId:defaults.channels[0]}]);
+  assert.equal(store.jobs.length,0);
+});
+
 test('large attachments split into self-contained reports',()=>{
   const data = {guildId:gid,userId,applicationId:'abcd1234ef56',messages:[1,2,3].map(n=>({
     id:'12000000000000000'+n,channelId:defaults.channels[0],content:'abc'.repeat(1000),
@@ -360,6 +395,121 @@ test('when the parent index misses threads, scoped search includes only its acti
   assert.equal(store.records(job)[0].channelId,archived);
 });
 
+test('a parent hit in one public thread does not suppress a missing older hit in another', async t => {
+  const store = memory(t);
+  const [parentId] = defaults.channels;
+  store.configure({channels:[parentId]});
+  const a='120000000000000001', b='120000000000000002';
+  const thread = id => ({id,parentId,guildId:gid,type:ChannelType.PublicThread});
+  const parent = {id:parentId, threads:{fetchArchived:async()=>({hasMore:false,threads:[thread(b)]})}};
+  const g = {...guild,channels:{cache:new Map([[parentId,parent]]),
+    fetchActiveThreads:async()=>({threads:[thread(a)]})}};
+  const queries=[];
+  const search={page:async ({threadIds,before})=>{
+    queries.push(threadIds);
+    return {messages:before ? [] : [threadIds ? hit('120000000000000004',b) : hit('120000000000000005',a)]};
+  }};
+  const queue=createQueue({guild:g,store,search,owner,delivery:output});
+  const job=await queue.accept(app);
+  await queue.idle();
+  assert.equal(job.state,'done');
+  assert.deepEqual(queries,[undefined,undefined,[b],[b]]);
+  assert.deepEqual(store.records(job).map(m=>m.channelId),[b,a]);
+  assert.equal(job.scopes[0].after,'120000000000000005');
+  assert.equal(job.scopes[0].parentHits,undefined);
+});
+
+test('direct mixed and private-only pages advance without storing private messages or passing their cursors to a gateway', async t => {
+  const store = memory(t);
+  const [parentId]=defaults.channels;
+  store.configure({channels:[parentId]});
+  const privateId='120000000000000001';
+  const pages = [
+    [hit('120000000000000005'),hit('120000000000000004',privateId)],
+    [hit('120000000000000003',privateId)],
+    [hit('120000000000000002')], [],
+  ];
+  const cursors=[], proxies=[];
+  const search=createSearch({env:{QA_BULES_URL:'https://example.org',QA_BULES_KEY:'offline'},
+    client:{rest:{get:async (_, {query})=>{
+      cursors.push(query.get('max_id'));
+      const messages=pages.shift().map(m=>[m]);
+      return {messages,total_results:cursors.length===1 ? 4 : messages.length,
+        threads:[{id:privateId,parent_id:parentId,type:ChannelType.PrivateThread}]};
+    }}},fetchImpl:async url=>{
+      proxies.push(url.searchParams.get('max_id'));
+      return Response.json({messages:[],total_results:0});
+    }});
+  const queue=createQueue({guild,store,search,owner,delivery:output});
+  const job=await queue.accept(app);
+  await queue.idle();
+  assert.equal(job.state,'done');
+  assert.deepEqual(cursors,[null,'120000000000000004','120000000000000003','120000000000000002']);
+  assert.deepEqual(proxies,['120000000000000002']);
+  assert.deepEqual(store.records(job).map(m=>m.id),['120000000000000002','120000000000000005']);
+  assert.equal(job.count,2);
+});
+
+test('manual refresh replaces a deleted report once, never on ordinary updates or forbidden edits', async t => {
+  const store=memory(t);
+  const everyone={};
+  const sent=[], edits=[];
+  let error;
+  const channel={id:defaults.review,guildId:gid,type:ChannelType.GuildText,
+    permissionsFor:m=>({has:()=>m!==everyone && m?.user?.id!==userId}),
+    send:async payload=>{sent.push(payload);return {id:String(sent.length)};},
+    messages:{edit:async id=>{ if (error) throw error; edits.push(id); }}};
+  const g={...guild,roles:{...guild.roles,everyone},channels:{fetch:async id=>({...channel,id})}};
+  const delivery=createDelivery(g,store);
+  const queue=createQueue({store,guild:g,owner,delivery,search:{page:async()=>({messages:[]})}});
+  const job=queue.manual(userId,owner);
+  await queue.idle();
+  error=Object.assign(new Error(),{status:404,code:10008});
+  await assert.rejects(delivery.update(job),{code:10008});
+  error=Object.assign(new Error(),{status:403,code:50013});
+  queue.resume(job,owner);
+  await queue.idle();
+  assert.equal(job.state,'failed');
+  assert.equal(sent.length,1);
+  error=Object.assign(new Error(),{status:404,code:10008});
+  const send=channel.send;
+  channel.send=async payload=>{error=null;return send(payload);};
+  queue.resume(job,owner);
+  await queue.idle();
+  assert.equal(job.state,'done');
+  assert.equal(sent.length,2);
+  assert.notEqual(sent[0].nonce,sent[1].nonce);
+  assert.equal(job.posts[0],'2');
+  assert.equal(edits.at(-1),'2');
+});
+
+test('delayed channel validation cannot overwrite settings after session replacement or job admission',async t=>{
+  const store=memory(t);
+  const everyone={};
+  const g={...guild,roles:{...guild.roles,everyone},channels:{}};
+  const panel=createPanel({guild:g,store,owner,queue:{},search:{}});
+  for (const mode of ['session','queued']) {
+    const started=Promise.withResolvers(), gate=Promise.withResolvers();
+    g.channels.fetch=async id=>{
+      started.resolve();
+      await gate.promise;
+      return {id,guildId:gid,type:ChannelType.GuildText,permissionsFor:m=>({has:()=>m!==everyone})};
+    };
+    store.setSession(owner,'000000000000');
+    let response;
+    const pending=panel.handle({guildId:gid,user:{id:owner},isChatInputCommand:()=>false,
+      customId:'qa:'+owner+':000000000000:review',values:[messageId],
+      deferUpdate:async()=>{},reply:async p=>{response=p;}});
+    await started.promise;
+    if(mode==='session') store.setSession(owner,'111111111111');
+    else store.jobs.push({state:'queued'});
+    gate.resolve();
+    await pending;
+    assert.match(response.content,/未保存/);
+    assert.equal(store.config.review,defaults.review);
+  }
+});
+
 test('panel session survives bot restart via SQLite while invalidating superseded panels', async t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-session-'));
   const opts = { defaults, directory, guildId: gid };
@@ -489,6 +639,16 @@ test('sub-thread source and private sub-thread review validate membership, skip 
   // Same-thread source & review links directly to the thread instead of messageId.
   await callPanel(pfx + 'source', { values: [reviewThreadId] });
   assert.equal(store.config.source, reviewThreadId);
+  const submit = (source,review) => callPanel(pfx + 'saveaddress', {
+    fields:{getTextInputValue:key=>key==='source'?source:review},
+  });
+  const link = 'https://discord.com/channels/' + gid + '/' + sourceThreadId + '/' + messageId;
+  assert.match(JSON.stringify(await submit(link.replace(gid,userId),reviewThreadId)),/本服/);
+  assert.match(JSON.stringify(await submit(link,parentTextId)),/全员/);
+  assert.equal(store.config.source,reviewThreadId);
+  await submit(link,reviewThreadId);
+  assert.equal(store.config.source,sourceThreadId);
+  assert.equal(store.config.review,reviewThreadId);
   const detailView = await callPanel(pfx + 'detail:' + job.id);
   assert.match(JSON.stringify(detailView), new RegExp(`${gid}/${reviewThreadId}/5555`));
 });

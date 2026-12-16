@@ -140,11 +140,12 @@ async function validatePage(body, scope, source, lookup) {
       (body.doing_deep_historical_index !== undefined && body.doing_deep_historical_index !== false)) {
     throw failure('PROTOCOL', source);
   }
-  if (body.partial || body.incomplete || body.incomplete_results || body.messages.length > LIMIT) {
+  if (body.partial || body.incomplete || body.incomplete_results || body.messages.length > (scope.probe ? 1 : LIMIT)) {
     throw failure('PARTIAL', source);
   }
   const threads = threadScopes(body.threads === undefined ? [] : body.threads, source);
   const messages = new Map();
+  const excluded = new Set();
   const before = scope.before === undefined ? MAX_ID + 1n : BigInt(scope.before);
   const after = scope.after === undefined ? 0n : BigInt(scope.after);
   for (const group of body.messages) {
@@ -168,11 +169,14 @@ async function validatePage(body, scope, source, lookup) {
         threads.set(message.channel_id, await lookup(message.channel_id));
       }
       const thread = threads.get(message.channel_id);
-      if (thread?.id !== message.channel_id || ![10, 11].includes(thread.type) ||
-          thread.parent_id !== scope.channelId ||
+      if (thread?.id !== message.channel_id || thread.parent_id !== scope.channelId ||
           (thread.guild_id !== undefined && thread.guild_id !== scope.guildId)) {
         throw failure('SCOPE', source);
       }
+      // Only a verified direct parent query can advance past a private hit.
+      // Proxies, explicit thread queries and unverified searches stay strict.
+      if (thread.type === 12 && source === 'bot' && scope.verify && !scope.threadIds) excluded.add(mid);
+      else if (![10, 11].includes(thread.type)) throw failure('SCOPE', source);
     }
     const previous = messages.get(mid);
     if (previous && previous.channel_id !== message.channel_id) throw failure('PROTOCOL', source);
@@ -181,7 +185,11 @@ async function validatePage(body, scope, source, lookup) {
   // Discord may return short pages for older messages, and total_results is
   // approximate. Only an empty, uncontradicted page marks the end of a scope.
   if (!messages.size && body.total_results > 0) throw failure('PARTIAL', source);
-  return [...messages.keys()].sort((a, b) => Math.sign(Number(b - a))).map(mid => messages.get(mid));
+  const ids = [...messages.keys()].sort((a, b) => Math.sign(Number(b - a)));
+  return {
+    messages: ids.filter(mid => !excluded.has(mid)).map(mid => messages.get(mid)),
+    ...(excluded.size ? { scanned:ids.length, cursor:String(ids.at(-1)) } : {}),
+  };
 }
 
 /**
@@ -316,29 +324,30 @@ function createSearch({
     }
   }
 
-  async function searchPage(scope, signal) {
-    const source = scope.primary ? sources[0] : enabled[next];
+  async function searchPage(scope, signal, source = scope.primary ? sources[0] : enabled[next]) {
     if (!source) throw failure('CONFIG');
     const route = `/guilds/${scope.guildId}/messages/search`;
     const query = queryFor(scope);
+    if (scope.probe) query.set('limit', '1');
     try {
       const body = await withRetries(source.name, signal, requestSignal => source.name === 'bot'
         ? botRequest(route, query, requestSignal)
         : remoteRequest(source, route, query, requestSignal));
-      const messages = await validatePage(body, scope, source.name,
+      const page = await validatePage(body, scope, source.name,
         channelId => lookupThread(channelId, signal, source.name));
+      const { messages } = page;
       if (signal.aborted) throw failure('ABORTED');
-      source.last = messages.length ? `成功（${messages.length} 条）` : '成功（空页）';
+      source.last = (scope.probe ? '自测' : '') + (messages.length ? `成功（${messages.length} 条）` : '成功（空页）');
       if (scope.verify && !messages.length && source.name !== 'bot') {
         return searchPage({ ...scope, primary:true }, signal);
       }
-      if (messages.length && !scope.threadIds) next = (enabled.indexOf(source) + 1) % enabled.length;
-      return { messages, source: source.name, ...(scope.verify ? {total:body.total_results} : {}) };
+      if (messages.length && !scope.threadIds && !scope.probe) next = (enabled.indexOf(source) + 1) % enabled.length;
+      return { ...page, source: source.name, ...(scope.verify ? {total:body.total_results} : {}) };
     } catch (error) {
       const reason = signal.aborted ? 'ABORTED' : Object.keys(REASONS).find(
         code => error?.code === `QA_SEARCH_${code}`,
       ) ?? 'PROTOCOL';
-      source.last = REASONS[reason];
+      source.last = (scope.probe ? '自测' : '') + REASONS[reason];
       throw failure(reason, source.name);
     }
   }
@@ -364,12 +373,33 @@ function createSearch({
     return abortable(pending, signal);
   }
 
+  // Check each configured route independently, sharing the collection queue
+  // and cooldown. Never advance pagination or expose the returned message.
+  async function probe({ guildId, userId, channelId }) {
+    if (![guildId, userId, channelId].every(value => id(value))) throw failure('INPUT');
+    const signal = AbortSignal.timeout(90_000);
+    const pending = queue.then(async () => {
+      for (const source of enabled) {
+        signal.throwIfAborted();
+        try {
+          await searchPage({ guildId, userId, channelId, probe:true }, signal, source);
+        } catch (error) {
+          if (signal.aborted || !error.code?.startsWith('QA_SEARCH_')) throw error;
+          // searchPage recorded the sanitized reason for this source.
+        }
+      }
+      return status();
+    });
+    queue = pending.catch(() => {});
+    return abortable(pending, signal);
+  }
+
   function status() {
     return sources.map(source => `${LABELS[source.name]}：${source.config}，上次${source.last ?? '未调用'}`)
       .join('\n');
   }
 
-  return { page, status };
+  return { page, probe, status };
 }
 
 module.exports = { createSearch };

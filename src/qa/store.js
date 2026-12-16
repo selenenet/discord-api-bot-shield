@@ -72,13 +72,14 @@ function initialize(db, defaults, decryptLegacy) {
     db.prepare('INSERT OR REPLACE INTO settings VALUES (1,?)').run(JSON.stringify(data));
     Object.assign(config, data);
   }
-  function savePage(job, page, parentId, { total, supplement = false } = {}) {
+  function savePage(job, page, parentId, { total, supplement = false, scanned, cursor } = {}) {
     const next = structuredClone(job);
     const scope = next.scopes[next.index];
     db.exec('BEGIN IMMEDIATE');
     try {
+      const parentHits = new Set(scope.parentHits);
       for (const m of page) {
-        if (!supplement && m.channel_id !== parentId) scope.threadHit = true;
+        if (!supplement && m.channel_id !== parentId) parentHits.add(m.channel_id);
         const ref = m.message_reference;
         const item = { id: m.id, channelId: m.channel_id, parentId,
           content: m.content || '', files: (m.attachments || []).map(f => f.filename),
@@ -87,17 +88,23 @@ function initialize(db, defaults, decryptLegacy) {
         if (!scope.newest || BigInt(m.id) > BigInt(scope.newest)) scope.newest = m.id;
       }
       // Explicit thread checks must never advance the parent search cursor.
-      if (!supplement && page.length) {
+      if (!supplement && (page.length || cursor)) {
+        if (parentHits.size) scope.parentHits = [...parentHits];
         scope.expected ??= total;
-        scope.received = (scope.received || 0) + page.length;
-        scope.before = page.at(-1).id;
+        scope.received = (scope.received || 0) + (scanned ?? page.length);
+        scope.before = cursor ?? page.at(-1).id;
+        // A cursor past an excluded private hit must stay on the direct route.
+        if (cursor) scope.directCursor = true;
+        else delete scope.directCursor;
       } else if (!supplement) {
         scope.before = undefined;
         scope.after = scope.newest;
         delete scope.expected;
         delete scope.received;
         delete scope.primaryOnly;
+        delete scope.directCursor;
         delete scope.threadHit;
+        delete scope.parentHits;
         next.index++;
       }
       save(next);

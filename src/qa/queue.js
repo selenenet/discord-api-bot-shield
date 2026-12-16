@@ -40,9 +40,9 @@ function createQueue({ store, search, delivery, guild, owner }) {
         const scope = job.scopes[job.index];
         const { channelId, before, after } = scope;
         const page = await search.page({ guildId: guild.id, userId: job.userId, channelId, before, after, signal,
-          verify:true, primary:!before || !!scope.primaryOnly });
+          verify:true, primary:!before || !!scope.primaryOnly || !!scope.directCursor });
         signal.throwIfAborted();
-        if (!page.messages.length) {
+        if (!page.messages.length && !page.cursor) {
           if (scope.received < scope.expected && !scope.primaryOnly) {
             // Reconcile discrepant indexes from the original lower bound.
             Object.assign(scope, {before:undefined, expected:undefined, received:0, primaryOnly:true});

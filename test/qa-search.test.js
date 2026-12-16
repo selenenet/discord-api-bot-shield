@@ -68,6 +68,34 @@ test('uses standard single-page filters and rotates only after successful nonemp
   assert.doesNotMatch(search.status(), /offline|https?:/);
 });
 
+test('one-hit self-check validates each route, hides response data and preserves the next collection source', async () => {
+  const calls = [];
+  const check = (label, query) => {
+    calls.push([label, query.get('limit')]);
+    assert.equal(query.get('author_id'), scope.userId);
+    assert.equal(query.get('channel_id'), scope.channelId);
+    if (query.get('limit') === '1') assert.equal(query.has('max_id'), false);
+  };
+  const search = create({ env:proxies, client:bot(async (_, {query}) => {
+    check('bot', query);
+    return result([message('800', { content:'sensitive' })]);
+  }), fetchImpl:async url => {
+    const bules = url.protocol === 'http:';
+    check(bules ? 'bules' : 'gateway', url.searchParams);
+    if (bules && url.searchParams.get('limit') === '1') return json({error:'sensitive'}, 403);
+    return json(result([]));
+  } });
+  await search.page(scope);
+  const report = await search.probe(scope);
+  assert.match(report, /主 Bot：已配置，上次自测成功（1 条）/);
+  assert.match(report, /Bules：已配置，上次自测鉴权失败/);
+  assert.match(report, /网关：已配置，上次自测成功（空页）/);
+  assert.doesNotMatch(report, /sensitive|offline|https?:/);
+  assert.equal((await search.page(scope)).source, 'bules');
+  await assert.rejects(search.probe({...scope,userId:''}), {code:'QA_SEARCH_INPUT'});
+  assert.deepEqual(calls, [['bot','25'], ['bot','1'], ['bules','1'], ['gateway','1'], ['bules','25']]);
+});
+
 test('selects only a marked hit in legacy context and verifies public thread parents', async () => {
   const hit = message('800', { channel_id: '301', hit: true, content: 'original message' });
   const context = message('801', { author: { id: '999' }, content: 'unrelated context' });

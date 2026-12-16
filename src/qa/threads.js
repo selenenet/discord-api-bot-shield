@@ -2,15 +2,16 @@
 const { ChannelType } = require('discord.js');
 const { Notice } = require('./delivery');
 
-// Some search indexes match only the literal channel filter. If a parent
-// yielded no child hits, check the public children explicitly in small groups.
+// A parent index may include only some public threads. Check the remaining
+// children explicitly, even when a different thread matched the parent.
 async function supplement({ job, scope, guild, store, search, signal }) {
   const parent = guild.channels?.cache?.get(scope.channelId);
-  if (!parent?.threads || scope.threadHit) return;
+  if (!parent?.threads) return;
+  const matched = new Set(scope.parentHits);
   const ids = new Set();
   function include(result) {
     for (const thread of result.threads.values()) {
-      if (thread.parentId === parent.id && thread.guildId === guild.id &&
+      if (!matched.has(thread.id) && thread.parentId === parent.id && thread.guildId === guild.id &&
         [ChannelType.PublicThread, ChannelType.AnnouncementThread].includes(thread.type)) ids.add(thread.id);
     }
   }

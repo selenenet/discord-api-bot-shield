@@ -33,12 +33,20 @@ async function privateAccess(thread, member) {
   }
 }
 
+async function fetchChannel(guild, id) {
+  try {
+    const channel = await guild.channels.fetch(id, {force:true});
+    if (channel?.guildId === guild.id) return channel;
+  } catch (error) {
+    if (error.code !== 'GuildChannelUnowned' && ![403,404].includes(error.status)) throw error;
+  }
+  throw new Notice('本服找不到频道 ' + id + ' 或 Bot 无权访问，请在系统设置选择本服频道。');
+}
+
 async function loadChannel(guild, id, actor) {
-  const channel = await guild.channels.fetch(id, {force:true});
-  if (!channel || channel.guildId !== guild.id) throw new Notice('找不到本服务器内配置的频道。');
+  const channel = await fetchChannel(guild, id);
   if (channel.isThread?.()) {
-    const parent = await guild.channels.fetch(channel.parentId, {force:true});
-    if (!parent || parent.guildId !== guild.id) throw new Notice('无法核对子区的父频道。');
+    await fetchChannel(guild, channel.parentId);
   }
   for (const member of actor ? [guild.members.me, actor] : [guild.members.me]) {
     requireAccess(channel, member, read);
@@ -68,6 +76,14 @@ async function loadDestination(guild, id, actor, review = false) {
   return target;
 }
 
+async function loadAnswerChannel(guild, id, actor) {
+  const channel = await loadChannel(guild, id, actor);
+  if (![ChannelType.GuildText, ChannelType.GuildForum, ChannelType.GuildAnnouncement].includes(channel.type)) {
+    throw new Notice('答疑区仅支持文字、公告或论坛父频道。');
+  }
+  return channel;
+}
+
 async function resolveChannels(guild, job, actor) {
   const target = await loadDestination(guild, job.review, actor, true);
   const applicant = await guild.members.fetch({user:job.userId, force:true});
@@ -80,10 +96,7 @@ async function resolveChannels(guild, job, actor) {
     requireAccess(target, guild.members.me, ['CreatePublicThreads', 'SendMessagesInThreads']);
   }
   for (const { channelId } of job.scopes) {
-    const channel = await loadChannel(guild, channelId, actor);
-    if (![ChannelType.GuildText, ChannelType.GuildForum, ChannelType.GuildAnnouncement].includes(channel.type)) {
-      throw new Notice('答疑区仅支持文字、公告或论坛父频道。');
-    }
+    await loadAnswerChannel(guild, channelId, actor);
   }
   return target;
 }
@@ -140,18 +153,27 @@ function createDelivery(guild, store) {
     return thread;
   }
 
-  async function write(job, target, index, content, files) {
+  async function write(job, target, index, content, files, recoverSignal) {
     const payload = { content, allowedMentions: noMentions, ...(files ? { files, attachments: [] } : {}) };
-    if (job.posts[index]) {
+    const previous = job.posts[index];
+    if (previous) {
       if (target.isThread?.() && target.archived && target.setArchived) await target.setArchived(false);
-      await target.messages.edit(job.posts[index], payload);
-    } else {
-      const nonce = createHash('sha256').update(job.id + ':' + index).digest('hex').slice(0, 24);
-      const post = await target.send({ ...payload, nonce, enforceNonce: true });
-      job.postChannelId = target.id;
-      job.posts[index] = post.id;
-      store.save(job);
+      try {
+        await target.messages.edit(previous, payload);
+        return;
+      } catch (error) {
+        // Recreate only on explicit operator recovery, never a status update
+        // or an ambiguous error such as a timeout or a permissions failure.
+        if (!recoverSignal || error.status !== 404 || error.code !== 10008) throw error;
+        recoverSignal.throwIfAborted();
+      }
     }
+    const key = job.id + ':' + index + (previous ? ':' + previous : '');
+    const nonce = createHash('sha256').update(key).digest('hex').slice(0, 24);
+    const post = await target.send({ ...payload, nonce, enforceNonce: true });
+    job.postChannelId = target.id;
+    job.posts[index] = post.id;
+    store.save(job);
   }
   async function update(job) {
     if (!job.posts[0]) return;
@@ -170,15 +192,15 @@ function createDelivery(guild, store) {
       const files = [{ name:'qa-' + job.applicationId + '-' + (i + 1) + '.html', attachment:reports[i] }];
       const content = i ? '答疑记录 · ' + job.applicationId : summary(guild, { ...job, state: 'done' });
       const part = reports.length > 1 ? ' · 第 ' + (i + 1) + '/' + reports.length + ' 份' : '';
-      await write(job, target, i, content + part, files);
+      await write(job, target, i, content + part, files, actor && i ? signal : undefined);
     }
   }
   async function begin(job, actor, signal) {
     const target = await destination(job, actor, true);
     signal.throwIfAborted();
-    await write(job, target, 0, summary(guild, job));
+    await write(job, target, 0, summary(guild, job), undefined, actor ? signal : undefined);
   }
   return { begin, publish, update };
 }
 
-module.exports = { Notice, createDelivery, destinations, labels, loadDestination, resolveChannels, splitReports, summary };
+module.exports = { Notice, createDelivery, destinations, labels, loadAnswerChannel, loadDestination, resolveChannels, splitReports, summary };
