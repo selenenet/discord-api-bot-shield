@@ -73,24 +73,43 @@ async function collectReplies({ job, messages, store, search, guildId, signal, c
   }
   async function distribute(items, channelOf, processItem) {
     if (!items.length) return;
-    const work = workers.length > sources.length ? interleaveChannels(items,channelOf) : items;
+    const lanes = [...workers];
+    let bulesCount = sources.includes('bules') ? search.bulesReplyConcurrency ?? 1 : 0;
+    for (let i=1; i<bulesCount; i++) lanes.push('bules');
+    const work = lanes.length > sources.length ? interleaveChannels(items,channelOf) : items;
     let firstError;
     // Claim only unstarted items. Once claimed, all waits and retries
     // belong to that same source. No duplicate work on slow responses.
     let cursor = 0;
+    const pending = [];
     const run = async source => {
       try {
         while (cursor < work.length) {
           requestSignal.throwIfAborted();
           await processItem(work[cursor++],source);
           onProgress();
+          // A resume can start without a search page. Let the first validated
+          // Bules read open more lanes in this layer, even on a one-layer job.
+          if (source === 'bules') {
+            const limit = search.bulesReplyConcurrency ?? 1;
+            if (bulesCount > limit) {
+              bulesCount--;
+              return;
+            }
+            while (bulesCount < limit && cursor < work.length && !requestSignal.aborted) {
+              bulesCount++;
+              pending.push(run(source));
+            }
+          }
         }
       } catch (error) {
         firstError ??= error;
         controller.abort();
       }
     };
-    await Promise.all(workers.slice(0,work.length).map(run));
+    for (const source of lanes.slice(0,work.length)) pending.push(run(source));
+    // Workers catch their own errors. Re-read length to drain later additions.
+    for (let i=0; i<pending.length; i++) await pending[i];
     signal.throwIfAborted();
     if (firstError) throw firstError;
   }

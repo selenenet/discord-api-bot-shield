@@ -173,7 +173,7 @@ test('single-worker and invalid configuration use the Discord SDK, never native 
   }
 });
 
-test('real dispatcher mixes channels and reaches 5+1+1 with no duplicate or missing replies',async()=>{
+for (const bulesLimit of [1,5]) test('dispatcher mixes channels and reaches 5+'+bulesLimit+'+1 without duplicate or missing replies',async()=>{
   const peaks={},inFlight={};
   let peak=0;
   const {search,calls}=makeSearch(async call=>{
@@ -183,19 +183,23 @@ test('real dispatcher mixes channels and reaches 5+1+1 with no duplicate or miss
     peak=Math.max(peak,Object.values(inFlight).reduce((a,b)=>a+b));
     await sleep(4);
     inFlight[host]--;
-    return ok(call,4);
+    const result=ok(call,4);
+    if (host==='gateway.invalid' || (host==='bules.invalid' && bulesLimit>1)) {
+      result.headers.set('X-QA-Reply-Concurrency','5');
+    }
+    return result;
   },{env:{QA_BULES_URL:'https://bules.invalid',QA_BULES_KEY:'a',
     QA_GATEWAY_URL:'https://gateway.invalid',QA_GATEWAY_KEY:'b'}});
-  const messages=Array.from({length:40},(_,n)=>({
+  const messages=Array.from({length:80},(_,n)=>({
     id:String(1000+n),replyId:String(200+n),replyChecked:true,parentId:'300',channelId:String(301+Math.floor(n/4)),
   }));
   const job={id:'test',userId:'999',scopes:[{channelId:'300'}]};
   await collectReplies({job,messages,store:{replies:()=>[],saveReplies(){}},search,
     guildId:'100',signal:new AbortController().signal,canRead:async()=>true,onProgress:()=>{}});
-  assert.deepEqual(peaks,{'discord.com':5,'bules.invalid':1,'gateway.invalid':1});
-  assert.equal(peak,7);
-  assert.equal(calls.length,40);
-  assert.equal(new Set(calls.map(x=>x.id)).size,40);
+  assert.deepEqual(peaks,{'discord.com':5,'bules.invalid':bulesLimit,'gateway.invalid':1});
+  assert.equal(peak,6+bulesLimit);
+  assert.equal(calls.length,messages.length);
+  assert.equal(new Set(calls.map(x=>x.id)).size,messages.length);
   assert.equal(new Set(calls.slice(0,7).map(x=>x.channel)).size,7);
   assert.ok(messages.every(m=>m.context[0].id===m.replyId));
 });
