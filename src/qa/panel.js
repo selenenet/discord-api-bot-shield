@@ -210,8 +210,10 @@ function createPanel({ guild, owner, store, queue, search }) {
         }
         case 'detail': {
           title = '申请 ' + job.applicationId;
+          const shards = job.scopes[job.index]?.shards;
+          const shardText = shards?.length ? ' · 时间分段 ' + shards.filter(s => s.done).length + '/' + shards.length : '';
           text = '<@' + job.userId + '> · ' + job.decision + '\n' + labels[job.state] + ' · 已保存 ' + job.count + ' 条 · ' +
-            job.index + '/' + job.scopes.length + ' 个频道已查完\n' + (job.notice || '');
+            job.index + '/' + job.scopes.length + ' 个频道已查完' + shardText + '\n' + (job.notice || '');
           if (job.posts[0]) text += '\n[查看审核消息](https://discord.com/channels/' + guild.id + '/' +
             (job.postChannelId || (job.source === job.review && job.messageId) || job.review) + '/' + job.posts[0] + ')';
           const actions = [button('detail:' + job.id,'刷新')];

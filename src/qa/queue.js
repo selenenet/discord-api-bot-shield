@@ -6,6 +6,38 @@ const { access, ID } = require('./application');
 const { supplement } = require('./threads');
 
 const busy = j => j.state === 'queued' || j.state === 'running';
+const SHARD_PAGE_SIZE = 25;
+const MAX_OFFSET = 9975;
+
+function alignCut(raw, lower, upper) {
+  if ((upper >> 22n) - (lower >> 22n) >= 2n) {
+    let aligned = (raw >> 22n) << 22n;
+    if (aligned <= lower + 1n) aligned = ((lower >> 22n) + 1n) << 22n;
+    if (aligned > lower + 1n && aligned < upper) return aligned;
+    return null;
+  }
+  return raw > lower + 1n && raw < upper ? raw : null;
+}
+
+function buildShards(sources, lower, upper, rawCuts, after) {
+  const unique = new Set();
+  for (const raw of rawCuts) {
+    const cut = alignCut(raw, lower, upper);
+    if (cut !== null) unique.add(cut);
+  }
+  const cuts = [...unique].sort((a, b) => (a > b ? -1 : a < b ? 1 : 0)).slice(0, sources.length - 1);
+  if (!cuts.length) return null;
+  const bounds = [upper, ...cuts, lower];
+  return Array.from({ length: cuts.length + 1 }, (_, i) => ({
+    id: i,
+    source: sources[i],
+    before: String(bounds[i]),
+    after: i < cuts.length ? String(bounds[i + 1] - 1n) : after,
+    done: false,
+    received: 0,
+  }));
+}
+
 function createQueue({ store, search, delivery, guild, owner }) {
   const { jobs, config, save } = store;
   let worker, current, stopping = false;
@@ -23,24 +55,141 @@ function createQueue({ store, search, delivery, guild, owner }) {
     if (!access(config, owner, { user: member.user, member })) throw new Notice('操作者已无盾构权限。');
     return member;
   }
+  async function planShards(job, scope, signal) {
+    const sources = typeof search.sources === 'function' ? search.sources() : [];
+    if (sources.length < 2 || typeof search.boundary !== 'function' ||
+        scope.primaryOnly || scope.directCursor || !scope.before) return false;
+    const remaining = Math.max(0, (scope.expected ?? 0) - (scope.received ?? 0));
+    const shardCount = Math.min(sources.length, Math.ceil(remaining / SHARD_PAGE_SIZE));
+    if (shardCount < 2) return false;
+    const lower = scope.after ? BigInt(scope.after) : 0n;
+    const upper = BigInt(scope.before);
+    if (upper - lower < BigInt(shardCount * 2)) return false;
+
+    const rawCuts = [];
+    const maxProbeOffset = Math.floor((remaining * (shardCount - 1)) / shardCount);
+    if (maxProbeOffset <= MAX_OFFSET) {
+      for (let k = 1; k < shardCount; k++) {
+        signal.throwIfAborted();
+        const offset = Math.floor((remaining * k) / shardCount);
+        if (offset < 1 || offset > MAX_OFFSET) continue;
+        const probe = await search.boundary({
+          guildId: guild.id, userId: job.userId, channelId: scope.channelId,
+          before: scope.before, after: scope.after, offset, order: 'desc', signal,
+        });
+        signal.throwIfAborted();
+        if (probe.id) rawCuts.push(BigInt(probe.id));
+      }
+    }
+    if (!rawCuts.length) {
+      signal.throwIfAborted();
+      const oldest = await search.boundary({
+        guildId: guild.id, userId: job.userId, channelId: scope.channelId,
+        before: scope.before, after: scope.after, order: 'asc', signal,
+      });
+      signal.throwIfAborted();
+      if (!oldest.id) return false;
+      const floor = BigInt(oldest.id);
+      if (floor < upper) {
+        const span = upper - floor;
+        for (let k = 1; k < shardCount; k++) {
+          rawCuts.push(floor + (span * BigInt(k)) / BigInt(shardCount));
+        }
+      }
+    }
+    const shards = buildShards(sources, lower, upper, rawCuts, scope.after);
+    if (!shards) return false;
+    const next = structuredClone(job);
+    next.scopes[next.index].shards = shards;
+    save(next);
+    Object.assign(job, next);
+    return true;
+  }
+
+  async function runShards(job, signal, maybeUpdate) {
+    const scopeIndex = job.index;
+    const channelId = job.scopes[scopeIndex].channelId;
+    const shardIds = job.scopes[scopeIndex].shards.filter(s => !s.done).map(s => s.id);
+    if (!shardIds.length) return;
+    const shardController = new AbortController();
+    const shardSignal = AbortSignal.any([signal, shardController.signal]);
+    let firstError;
+    const runOne = async shardId => {
+      try {
+        for (;;) {
+          shardSignal.throwIfAborted();
+          const shard = job.scopes[scopeIndex]?.shards?.find(s => s.id === shardId);
+          if (!shard || shard.done) break;
+          const page = await search.page({
+            guildId: guild.id,
+            userId: job.userId,
+            channelId,
+            before: shard.before,
+            after: shard.after,
+            signal: shardSignal,
+            verify: true,
+            source: shard.directCursor ? 'bot' : shard.source,
+          });
+          shardSignal.throwIfAborted();
+          store.saveShardPage(job, shardId, page.messages, channelId, page);
+          maybeUpdate();
+        }
+      } catch (error) {
+        if (!firstError || (firstError.code === 'QA_SEARCH_ABORTED' && error.code !== 'QA_SEARCH_ABORTED')) {
+          firstError = error;
+        }
+        shardController.abort();
+      }
+    };
+    await Promise.all(shardIds.map(runOne));
+    signal.throwIfAborted();
+    if (firstError) throw firstError;
+  }
+
   async function run(job) {
     const controller = new AbortController();
     current = { job, controller };
     const { signal } = controller;
     job.state = 'running';
     save(job);
+    let updatePromise = Promise.resolve();
     try {
       if (!matchesScope(job)) throw new Notice('频道配置已变化，请重新采集。');
       const actor = await getActor(job);
       signal.throwIfAborted();
       await delivery.begin(job, actor, signal);
       let last = Date.now();
+      let updating = false;
+      const maybeUpdate = () => {
+        if (updating || Date.now() - last <= 30000) return;
+        updating = true;
+        last = Date.now();
+        updatePromise = delivery.update(job).catch(() => {}).finally(() => { updating = false; });
+      };
       while (job.index < job.scopes.length) {
         signal.throwIfAborted();
         const scope = job.scopes[job.index];
+        if (scope.shards?.length) {
+          await runShards(job, signal, maybeUpdate);
+          await updatePromise;
+          signal.throwIfAborted();
+          const refreshed = job.scopes[job.index];
+          if (refreshed.received < refreshed.expected && !refreshed.primaryOnly) {
+            Object.assign(refreshed, { before: undefined, expected: undefined, received: 0, primaryOnly: true });
+            delete refreshed.shards;
+            save(job);
+            continue;
+          }
+          if (refreshed.received < refreshed.expected) job.notice = '索引总数有变化，仅展示本次可检索的记录。';
+          await supplement({ job, scope: refreshed, guild, store, search, signal });
+          signal.throwIfAborted();
+          store.completeScope(job);
+          continue;
+        }
         const { channelId, before, after } = scope;
+        const firstPage = !before;
         const page = await search.page({ guildId: guild.id, userId: job.userId, channelId, before, after, signal,
-          verify:true, primary:!before || !!scope.primaryOnly || !!scope.directCursor });
+          verify:true, primary:firstPage || !!scope.primaryOnly || !!scope.directCursor });
         signal.throwIfAborted();
         if (!page.messages.length && !page.cursor) {
           if (scope.received < scope.expected && !scope.primaryOnly) {
@@ -54,16 +203,18 @@ function createQueue({ store, search, delivery, guild, owner }) {
           signal.throwIfAborted();
         }
         store.savePage(job, page.messages, channelId, page);
-        if (Date.now() - last > 30000) {
-          await delivery.update(job);
-          last = Date.now();
+        if (firstPage && (page.messages.length || page.cursor)) {
+          await planShards(job, job.scopes[job.index], signal);
         }
+        maybeUpdate();
       }
+      await updatePromise;
       signal.throwIfAborted();
       await delivery.publish(job, signal, await getActor(job));
       signal.throwIfAborted();
       job.state = 'done';
     } catch (error) {
+      await updatePromise;
       if (!signal.aborted) {
         job.state = 'failed';
         job.notice = error instanceof Notice || String(error.code).startsWith('QA_SEARCH_') ?

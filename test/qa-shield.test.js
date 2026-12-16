@@ -652,3 +652,205 @@ test('sub-thread source and private sub-thread review validate membership, skip 
   const detailView = await callPanel(pfx + 'detail:' + job.id);
   assert.match(JSON.stringify(detailView), new RegExp(`${gid}/${reviewThreadId}/5555`));
 });
+
+test('splits a large channel into disjoint time-interval shards across bot, bules and gateway concurrently without gaps', async t => {
+  const store = memory(t);
+  const [channelId] = defaults.channels;
+  store.configure({ channels: [channelId] });
+  // 100 real-format 64-bit snowflakes spaced 10s apart (including exact 0 lower-22-bit boundary IDs).
+  const epoch = 1420070400000n;
+  const baseMs = 1760000000000n;
+  const dataset = Array.from({ length: 100 }, (_, i) => {
+    const ms = baseMs + BigInt(i) * 10000n;
+    const sf = String(((ms - epoch) << 22n) | BigInt(i % 4));
+    return hit(sf, channelId);
+  }).reverse(); // newest first
+
+  const queryDataset = q => {
+    const min = q.get('min_id') ? BigInt(q.get('min_id')) : 0n;
+    const max = q.get('max_id') ? BigInt(q.get('max_id')) : (1n << 64n);
+    const limit = Number(q.get('limit') || 25);
+    const offset = Number(q.get('offset') || 0);
+    const order = q.get('sort_order') || 'desc';
+    let filtered = dataset.filter(m => BigInt(m.id) > min && BigInt(m.id) < max);
+    if (order === 'asc') filtered = [...filtered].reverse();
+    return {
+      total_results: filtered.length,
+      messages: filtered.slice(offset, offset + limit).map(m => [m]),
+    };
+  };
+
+  let inFlight = 0, maxInFlight = 0;
+  const sourceRanges = { bot: [], bules: [], gateway: [] };
+  const releaseAll = Promise.withResolvers();
+  let shardBarriersHit = 0;
+  const track = async (name, q) => {
+    const isShardPage = q.get('limit') === '25' && q.has('max_id');
+    if (isShardPage) {
+      sourceRanges[name].push([q.get('min_id') || null, q.get('max_id') || null]);
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      if (++shardBarriersHit === 3) releaseAll.resolve();
+      if (shardBarriersHit <= 3) await releaseAll.promise;
+      inFlight--;
+    }
+    return queryDataset(q);
+  };
+
+  const search = createSearch({
+    env: {
+      QA_BULES_URL: 'http://127.0.0.1:8765', QA_BULES_KEY: 'test-bules',
+      QA_GATEWAY_URL: 'https://gateway.example.org', QA_GATEWAY_KEY: 'test-gateway',
+    },
+    retryBaseMs: 0,
+    client: { rest: { get: async (_, { query }) => track('bot', query) } },
+    fetchImpl: async url => Response.json(await track(url.protocol === 'http:' ? 'bules' : 'gateway', url.searchParams)),
+  });
+  const queue = createQueue({ store, guild, owner, search, delivery: output });
+  const job = await queue.accept(app);
+  await queue.idle();
+
+  assert.equal(job.state, 'done');
+  assert.equal(maxInFlight, 3);
+  assert.ok(sourceRanges.bot.length > 0 && sourceRanges.bules.length > 0 && sourceRanges.gateway.length > 0);
+  // Every single one of the 100 messages is captured with zero gaps and zero duplicates.
+  const savedIds = store.records(job).map(m => m.id);
+  const expectedIds = [...dataset].reverse().map(m => m.id);
+  assert.deepEqual(savedIds, expectedIds);
+  assert.equal(job.count, 100);
+  assert.equal(job.scopes[0].shards, undefined);
+  assert.equal(job.scopes[0].after, dataset[0].id);
+
+  // Incremental refresh after a sharded crawl fetches only newer messages.
+  const newer = hit(String(((baseMs + 2000n * 10000n - epoch) << 22n) | 1n), channelId);
+  dataset.unshift(newer);
+  queue.resume(job, owner);
+  await queue.idle();
+  assert.equal(job.state, 'done');
+  assert.equal(job.count, 101);
+  assert.equal(job.scopes[0].after, newer.id);
+});
+
+test('sharded failure aborts sibling sources, persists per-shard cursors and resumes only unfinished shards', async t => {
+  const store = memory(t);
+  const [channelId] = defaults.channels;
+  store.configure({ channels: [channelId] });
+  const epoch = 1420070400000n;
+  const baseMs = 1760000000000n;
+  const dataset = Array.from({ length: 140 }, (_, i) => {
+    const sf = String(((baseMs + BigInt(i) * 10000n - epoch) << 22n));
+    return hit(sf, channelId);
+  }).reverse();
+
+  const queryDataset = q => {
+    const min = q.get('min_id') ? BigInt(q.get('min_id')) : 0n;
+    const max = q.get('max_id') ? BigInt(q.get('max_id')) : (1n << 64n);
+    const limit = Number(q.get('limit') || 25);
+    const offset = Number(q.get('offset') || 0);
+    const filtered = dataset.filter(m => BigInt(m.id) > min && BigInt(m.id) < max);
+    return { total_results: filtered.length, messages: filtered.slice(offset, offset + limit).map(m => [m]) };
+  };
+
+  let failGateway = true, bulesCallsAfterFail = 0;
+  const bulesFinished = Promise.withResolvers();
+  let bulesPages = 0;
+  const search = createSearch({
+    env: {
+      QA_BULES_URL: 'http://127.0.0.1:8765', QA_BULES_KEY: 'test-bules',
+      QA_GATEWAY_URL: 'https://gateway.example.org', QA_GATEWAY_KEY: 'test-gateway',
+    },
+    maxAttempts: 1,
+    retryBaseMs: 0,
+    client: { rest: { get: async (_, { query }) => queryDataset(query) } },
+    fetchImpl: async url => {
+      if (url.protocol === 'http:') {
+        if (!failGateway) bulesCallsAfterFail++;
+        const page = queryDataset(url.searchParams);
+        bulesPages++;
+        const lastId = page.messages.at(-1)?.[0]?.id;
+        const minId = url.searchParams.get('min_id');
+        if (!page.messages.length || (lastId && minId && BigInt(lastId) <= BigInt(minId) + 1n)) {
+          setTimeout(() => bulesFinished.resolve(), 10);
+        }
+        return Response.json(page);
+      }
+      if (failGateway) {
+        // Let bules complete its shard before gateway fails.
+        await bulesFinished.promise;
+        return Response.json({ error: 'down' }, { status: 503 });
+      }
+      return Response.json(queryDataset(url.searchParams));
+    },
+  });
+  const queue = createQueue({ store, guild, owner, search, delivery: output });
+  const job = await queue.accept(app);
+  await queue.idle();
+
+  assert.equal(job.state, 'failed');
+  assert.match(job.notice, /网关/);
+  assert.equal(job.scopes[0].shards.length, 3);
+  const bulesShard = job.scopes[0].shards.find(s => s.source === 'bules');
+  assert.equal(bulesShard.done, true);
+  assert.equal(job.scopes[0].shards.find(s => s.source === 'gateway').done, false);
+
+  // Restore gateway and resume: bules's already-finished shard is skipped, remaining shards finish cleanly.
+  failGateway = false;
+  queue.resume(job, owner);
+  await queue.idle();
+  assert.equal(job.state, 'done');
+  assert.equal(bulesCallsAfterFail, 0);
+  assert.equal(job.count, 140);
+  assert.equal(store.records(job).length, 140);
+});
+
+test('falls back to ascending equal-time split when remaining estimate exceeds Discord offset cap', async t => {
+  const store = memory(t);
+  const [channelId] = defaults.channels;
+  store.configure({ channels: [channelId] });
+  const epoch = 1420070400000n;
+  const baseMs = 1760000000000n;
+  const dataset = Array.from({ length: 60 }, (_, i) => {
+    const sf = String(((baseMs + BigInt(i) * 60000n - epoch) << 22n));
+    return hit(sf, channelId);
+  }).reverse();
+
+  let sawAsc = false, sawHighOffset = false;
+  const queryDataset = (q, inflateFirst = false) => {
+    const min = q.get('min_id') ? BigInt(q.get('min_id')) : 0n;
+    const max = q.get('max_id') ? BigInt(q.get('max_id')) : (1n << 64n);
+    const limit = Number(q.get('limit') || 25);
+    const offset = Number(q.get('offset') || 0);
+    const order = q.get('sort_order') || 'desc';
+    if (order === 'asc') sawAsc = true;
+    if (offset > 9975) sawHighOffset = true;
+    let filtered = dataset.filter(m => BigInt(m.id) > min && BigInt(m.id) < max);
+    if (order === 'asc') filtered = [...filtered].reverse();
+    return {
+      total_results: inflateFirst ? 20000 : filtered.length,
+      messages: filtered.slice(offset, offset + limit).map(m => [m]),
+    };
+  };
+
+  let firstBot = true;
+  const search = createSearch({
+    env: {
+      QA_BULES_URL: 'http://127.0.0.1:8765', QA_BULES_KEY: 'test-bules',
+      QA_GATEWAY_URL: 'https://gateway.example.org', QA_GATEWAY_KEY: 'test-gateway',
+    },
+    retryBaseMs: 0,
+    client: { rest: { get: async (_, { query }) => {
+      const inflate = firstBot;
+      firstBot = false;
+      return queryDataset(query, inflate);
+    } } },
+    fetchImpl: async url => Response.json(queryDataset(url.searchParams)),
+  });
+  const queue = createQueue({ store, guild, owner, search, delivery: output });
+  const job = await queue.accept(app);
+  await queue.idle();
+
+  assert.equal(job.state, 'done');
+  assert.equal(sawAsc, true);
+  assert.equal(sawHighOffset, false);
+  assert.equal(job.count, 60);
+});

@@ -98,17 +98,18 @@ async function abortable(promise, signal) {
   }
 }
 
-function queryFor({ userId, channelId, before, after, threadIds }) {
+function queryFor({ userId, channelId, before, after, threadIds, order = 'desc', offset }) {
   const query = new URLSearchParams({
     limit: String(LIMIT),
     author_id: userId,
     channel_id: channelId,
     sort_by: 'timestamp',
-    sort_order: 'desc',
+    sort_order: order,
     include_nsfw: 'true',
   });
   if (before !== undefined) query.set('max_id', before);
   if (after !== undefined) query.set('min_id', after);
+  if (offset > 0) query.set('offset', String(offset));
   if (threadIds) {
     query.delete('channel_id');
     for (const id of threadIds) query.append('channel_id', id);
@@ -184,7 +185,7 @@ async function validatePage(body, scope, source, lookup) {
   }
   // Discord may return short pages for older messages, and total_results is
   // approximate. Only an empty, uncontradicted page marks the end of a scope.
-  if (!messages.size && body.total_results > 0) throw failure('PARTIAL', source);
+  if (!messages.size && body.total_results > 0 && !(scope.offset > 0)) throw failure('PARTIAL', source);
   const ids = [...messages.keys()].sort((a, b) => Math.sign(Number(b - a)));
   return {
     messages: ids.filter(mid => !excluded.has(mid)).map(mid => messages.get(mid)),
@@ -213,9 +214,9 @@ function createSearch({
   const rest = client?.rest;
   const hasBot = typeof rest?.get === 'function';
   const sources = [
-    { name: 'bot', config: hasBot ? '已配置' : '未配置' },
-    remote('bules', env.QA_BULES_URL, env.QA_BULES_KEY),
-    remote('gateway', env.QA_GATEWAY_URL, env.QA_GATEWAY_KEY),
+    { name: 'bot', config: hasBot ? '已配置' : '未配置', queue: Promise.resolve(), cooldownUntil: 0 },
+    { ...remote('bules', env.QA_BULES_URL, env.QA_BULES_KEY), queue: Promise.resolve(), cooldownUntil: 0 },
+    { ...remote('gateway', env.QA_GATEWAY_URL, env.QA_GATEWAY_KEY), queue: Promise.resolve(), cooldownUntil: 0 },
   ];
   for (const source of sources.slice(1)) {
     if (source.key && (source.key === env.DISCORD_TOKEN || source.key === client?.token ||
@@ -226,23 +227,35 @@ function createSearch({
   }
   const enabled = sources.filter(source => source.config === '已配置');
   let next = 0;
-  let queue = Promise.resolve();
-  let cooldownUntil = 0;
+  let rotationQueue = Promise.resolve();
+  let rotationCooldownUntil = 0;
 
-  function coolDown(ms) {
-    cooldownUntil = Math.max(cooldownUntil, performance.now() + ms);
+  function coolDown(source, ms, shared = false) {
+    const until = performance.now() + ms;
+    source.cooldownUntil = Math.max(source.cooldownUntil, until);
+    if (shared) rotationCooldownUntil = Math.max(rotationCooldownUntil, until);
   }
 
-  async function waitForCooldown(signal, source) {
-    let remaining = Math.ceil(cooldownUntil - performance.now());
-    if (remaining > maxCooldownMs) throw failure('COOLDOWN', source);
+  async function waitForCooldown(signal, source, shared = false) {
+    const target = () => shared ? Math.max(source.cooldownUntil, rotationCooldownUntil) : source.cooldownUntil;
+    let remaining = Math.ceil(target() - performance.now());
+    if (remaining > maxCooldownMs) throw failure('COOLDOWN', source.name);
     while (remaining > 0) {
       await sleep(remaining, undefined, { signal });
-      remaining = Math.ceil(cooldownUntil - performance.now());
+      remaining = Math.ceil(target() - performance.now());
     }
   }
 
-  async function botRequest(route, query, signal) {
+  function enqueue(source, signal, task) {
+    const pending = source.queue.then(() => {
+      if (signal.aborted) throw failure('ABORTED');
+      return task();
+    });
+    source.queue = pending.catch(() => {});
+    return abortable(pending, signal);
+  }
+
+  async function botRequest(route, query, signal, shared = false) {
     const controller = new AbortController();
     const requestSignal = AbortSignal.any([signal, controller.signal]);
     let status;
@@ -250,10 +263,10 @@ function createSearch({
       if (request.data?.signal !== requestSignal) return;
       status = response.status;
       const delay = headerDelay(response.headers);
-      coolDown(delay);
+      coolDown(sources[0], delay, shared);
       if (status === 429) {
         // Stop REST's internal 429 loop. The search queue owns the next attempt.
-        coolDown(delay || retryBaseMs);
+        coolDown(sources[0], delay || retryBaseMs, shared);
         controller.abort();
       }
     }
@@ -271,7 +284,7 @@ function createSearch({
     }
   }
 
-  async function remoteRequest(source, route, query, signal) {
+  async function remoteRequest(source, route, query, signal, shared = false) {
     const url = new URL(`/api/v10${route}`, source.origin);
     url.search = query.toString();
     let response;
@@ -285,7 +298,7 @@ function createSearch({
     } catch {
       return { code: 'NETWORK' };
     }
-    coolDown(headerDelay(response.headers));
+    coolDown(source, headerDelay(response.headers), shared);
     if (response.headers.get('x-proxy-partial')?.toLowerCase() === 'true') {
       void response.body?.cancel?.().catch(() => {});
       return { code: 'PARTIAL' };
@@ -304,44 +317,44 @@ function createSearch({
     return { body, code: code ?? responseCode(response.status, body) };
   }
 
-  async function lookupThread(channelId, signal, source) {
-    if (!hasBot) throw failure('SCOPE', source);
-    return withRetries(source, signal, requestSignal =>
-      botRequest(`/channels/${channelId}`, undefined, requestSignal));
+  async function lookupThread(channelId, signal, source, shared = false) {
+    if (!hasBot) throw failure('SCOPE', source.name);
+    const run = () => withRetries(sources[0], signal, requestSignal =>
+      botRequest(`/channels/${channelId}`, undefined, requestSignal, shared), shared);
+    return source === sources[0] ? run() : enqueue(sources[0], signal, run);
   }
 
-  async function withRetries(source, signal, request) {
+  async function withRetries(source, signal, request, shared = false) {
     for (let attempt = 0; ; attempt++) {
-      await waitForCooldown(signal, source);
+      await waitForCooldown(signal, source, shared);
       if (signal.aborted) throw failure('ABORTED');
       const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]);
       const { body, code, delay } = await request(requestSignal);
       if (signal.aborted) throw failure('ABORTED');
       if (!code) return body;
-      if (!['INDEX', 'RATE', 'NETWORK', 'SERVER'].includes(code)) throw failure(code, source);
-      coolDown(Math.max(seconds(body?.retry_after) ?? 0, delay ?? 0, retryBaseMs * 2 ** attempt));
-      if (attempt + 1 === maxAttempts) throw failure(code, source);
+      if (!['INDEX', 'RATE', 'NETWORK', 'SERVER'].includes(code)) throw failure(code, source.name);
+      coolDown(source, Math.max(seconds(body?.retry_after) ?? 0, delay ?? 0, retryBaseMs * 2 ** attempt), shared);
+      if (attempt + 1 === maxAttempts) throw failure(code, source.name);
     }
   }
 
-  async function searchPage(scope, signal, source = scope.primary ? sources[0] : enabled[next]) {
+  async function searchPage(scope, signal, source, shared = false) {
     if (!source) throw failure('CONFIG');
     const route = `/guilds/${scope.guildId}/messages/search`;
     const query = queryFor(scope);
     if (scope.probe) query.set('limit', '1');
     try {
-      const body = await withRetries(source.name, signal, requestSignal => source.name === 'bot'
-        ? botRequest(route, query, requestSignal)
-        : remoteRequest(source, route, query, requestSignal));
+      const body = await withRetries(source, signal, requestSignal => source.name === 'bot'
+        ? botRequest(route, query, requestSignal, shared)
+        : remoteRequest(source, route, query, requestSignal, shared), shared);
       const page = await validatePage(body, scope, source.name,
-        channelId => lookupThread(channelId, signal, source.name));
+        channelId => lookupThread(channelId, signal, source, shared));
       const { messages } = page;
       if (signal.aborted) throw failure('ABORTED');
       source.last = (scope.probe ? '自测' : '') + (messages.length ? `成功（${messages.length} 条）` : '成功（空页）');
-      if (scope.verify && !messages.length && source.name !== 'bot') {
-        return searchPage({ ...scope, primary:true }, signal);
+      if (shared && messages.length && !scope.threadIds && !scope.probe) {
+        next = (enabled.indexOf(source) + 1) % enabled.length;
       }
-      if (messages.length && !scope.threadIds && !scope.probe) next = (enabled.indexOf(source) + 1) % enabled.length;
       return { ...page, source: source.name, ...(scope.verify ? {total:body.total_results} : {}) };
     } catch (error) {
       const reason = signal.aborted ? 'ABORTED' : Object.keys(REASONS).find(
@@ -355,22 +368,81 @@ function createSearch({
   async function page(input) {
     if (!object(input)) throw failure('INPUT');
     const { guildId, userId, channelId, before, after, signal = new AbortController().signal,
-      verify = false, primary = false, threadIds } = input;
+      verify = false, primary = false, threadIds, source: explicitSource } = input;
     if (![guildId, userId, channelId].every(value => id(value)) ||
         (before !== undefined && !id(before, true)) || (after !== undefined && !id(after, true)) ||
         (before !== undefined && after !== undefined && BigInt(after) >= BigInt(before)) ||
         ((primary || verify) && !hasBot) ||
-        (threadIds && (!primary || !Array.isArray(threadIds) || !threadIds.length || threadIds.length > 50 ||
+        (explicitSource !== undefined && (!LABELS[explicitSource] || (primary && explicitSource !== 'bot'))) ||
+        (threadIds && ((!primary && explicitSource !== 'bot') || !Array.isArray(threadIds) || !threadIds.length || threadIds.length > 50 ||
           !threadIds.every(value => id(value)))) || !(signal instanceof AbortSignal)) {
       throw failure('INPUT');
     }
     if (signal.aborted) throw failure('ABORTED');
-    const pending = queue.then(() => {
+    if (explicitSource !== undefined) {
+      const target = enabled.find(s => s.name === explicitSource);
+      if (!target) throw failure('CONFIG', explicitSource);
+      const result = await enqueue(target, signal, () =>
+        searchPage({ guildId, userId, channelId, before, after, verify, threadIds }, signal, target, false));
+      if (verify && !result.messages.length && !result.cursor && target.name !== 'bot') {
+        return enqueue(sources[0], signal, () =>
+          searchPage({ guildId, userId, channelId, before, after, verify, primary: true }, signal, sources[0], false));
+      }
+      return result;
+    }
+    const pending = rotationQueue.then(async () => {
       if (signal.aborted) throw failure('ABORTED');
-      return searchPage({ guildId, userId, channelId, before, after, verify, primary, threadIds }, signal);
+      const target = primary ? sources[0] : enabled[next];
+      if (!target) throw failure('CONFIG');
+      const result = await enqueue(target, signal, () =>
+        searchPage({ guildId, userId, channelId, before, after, verify, primary, threadIds }, signal, target, true));
+      if (verify && !result.messages.length && !result.cursor && target.name !== 'bot') {
+        return enqueue(sources[0], signal, () =>
+          searchPage({ guildId, userId, channelId, before, after, verify, primary: true }, signal, sources[0], true));
+      }
+      return result;
     });
-    queue = pending.catch(() => {});
+    rotationQueue = pending.catch(() => {});
     return abortable(pending, signal);
+  }
+
+  // Probe a single public boundary snowflake on the primary Bot route without
+  // mutating rotation state or returning private-thread message IDs.
+  async function boundary(input) {
+    if (!object(input)) throw failure('INPUT');
+    const { guildId, userId, channelId, before, after, offset = 0, order = 'desc',
+      signal = new AbortController().signal } = input;
+    if (!hasBot || ![guildId, userId, channelId].every(value => id(value)) ||
+        (before !== undefined && !id(before, true)) || (after !== undefined && !id(after, true)) ||
+        (before !== undefined && after !== undefined && BigInt(after) >= BigInt(before)) ||
+        !Number.isInteger(offset) || offset < 0 || offset > 9975 ||
+        !['asc', 'desc'].includes(order) || !(signal instanceof AbortSignal)) {
+      throw failure('INPUT');
+    }
+    if (signal.aborted) throw failure('ABORTED');
+    return enqueue(sources[0], signal, async () => {
+      const scope = { guildId, userId, channelId, before, after, verify: true, probe: true, offset, order };
+      const route = `/guilds/${guildId}/messages/search`;
+      const query = queryFor(scope);
+      query.set('limit', '1');
+      try {
+        const body = await withRetries(sources[0], signal, requestSignal =>
+          botRequest(route, query, requestSignal, false), false);
+        const validated = await validatePage(body, scope, 'bot',
+          cid => lookupThread(cid, signal, sources[0], false));
+        if (signal.aborted) throw failure('ABORTED');
+        return {
+          id: validated.messages[0]?.id ?? null,
+          excluded: !!validated.cursor,
+          total: body.total_results,
+        };
+      } catch (error) {
+        const reason = signal.aborted ? 'ABORTED' : Object.keys(REASONS).find(
+          code => error?.code === `QA_SEARCH_${code}`,
+        ) ?? 'PROTOCOL';
+        throw failure(reason, 'bot');
+      }
+    });
   }
 
   // Check each configured route independently, sharing the collection queue
@@ -378,11 +450,12 @@ function createSearch({
   async function probe({ guildId, userId, channelId }) {
     if (![guildId, userId, channelId].every(value => id(value))) throw failure('INPUT');
     const signal = AbortSignal.timeout(90_000);
-    const pending = queue.then(async () => {
+    const pending = rotationQueue.then(async () => {
       for (const source of enabled) {
         signal.throwIfAborted();
         try {
-          await searchPage({ guildId, userId, channelId, probe:true }, signal, source);
+          await enqueue(source, signal, () =>
+            searchPage({ guildId, userId, channelId, probe:true }, signal, source, true));
         } catch (error) {
           if (signal.aborted || !error.code?.startsWith('QA_SEARCH_')) throw error;
           // searchPage recorded the sanitized reason for this source.
@@ -390,7 +463,7 @@ function createSearch({
       }
       return status();
     });
-    queue = pending.catch(() => {});
+    rotationQueue = pending.catch(() => {});
     return abortable(pending, signal);
   }
 
@@ -399,7 +472,7 @@ function createSearch({
       .join('\n');
   }
 
-  return { page, probe, status };
+  return { page, boundary, probe, status, sources: () => enabled.map(source => source.name) };
 }
 
 module.exports = { createSearch };

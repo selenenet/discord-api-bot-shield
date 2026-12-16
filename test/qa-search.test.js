@@ -322,3 +322,98 @@ test('handles actual Discord REST parsing and native 429 handling with an offlin
     rest.clearHandlerSweeper();
   }
 });
+
+test('runs explicit independent sources concurrently while serializing and cooling down each source independently', async () => {
+  const gates = {
+    bot: Promise.withResolvers(),
+    bules: Promise.withResolvers(),
+    gateway: Promise.withResolvers(),
+  };
+  const started = [];
+  let active = 0, maxActive = 0, bulesCalls = 0, bulesFirstDone = 0, bulesSecondStart = 0, gatewayDone = 0;
+  const search = create({
+    env: proxies,
+    client: bot(async () => {
+      started.push('bot');
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await gates.bot.promise;
+      active--;
+      return result([message('850')]);
+    }),
+    fetchImpl: async url => {
+      const name = url.protocol === 'http:' ? 'bules' : 'gateway';
+      if (name === 'bules') {
+        bulesCalls++;
+        if (bulesCalls === 1) {
+          started.push('bules-1');
+          active++;
+          maxActive = Math.max(maxActive, active);
+          await gates.bules.promise;
+          active--;
+          bulesFirstDone = performance.now();
+          return json(result([message('750')]), 200, {
+            'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset-After': '0.03',
+          });
+        }
+        bulesSecondStart = performance.now();
+        return json(result([message('740')]));
+      }
+      started.push('gateway');
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await gates.gateway.promise;
+      active--;
+      gatewayDone = performance.now();
+      return json(result([message('650')]));
+    },
+  });
+  assert.deepEqual(search.sources(), ['bot', 'bules', 'gateway']);
+  const pBot = search.page({ ...scope, source: 'bot' });
+  const pBules1 = search.page({ ...scope, source: 'bules' });
+  const pBules2 = search.page({ ...scope, source: 'bules' });
+  const pGateway = search.page({ ...scope, source: 'gateway' });
+  await sleep(10);
+  // All 3 distinct sources run concurrently, while bules-2 waits in bules's own queue.
+  assert.equal(maxActive, 3);
+  assert.equal(bulesCalls, 1);
+  gates.bules.resolve();
+  gates.gateway.resolve();
+  gates.bot.resolve();
+  const [rBot, rBules1, rBules2, rGateway] = await Promise.all([pBot, pBules1, pBules2, pGateway]);
+  assert.deepEqual([rBot.source, rBules1.source, rBules2.source, rGateway.source], ['bot', 'bules', 'bules', 'gateway']);
+  assert.ok(bulesSecondStart - bulesFirstDone >= 25);
+  assert.ok(gatewayDone <= bulesSecondStart);
+});
+
+test('boundary probes quantile offsets and ascending floor without exposing private hits', async () => {
+  const seen = [];
+  const privateId = '399';
+  const search = create({
+    client: bot(async (_, { query }) => {
+      const q = Object.fromEntries(query);
+      seen.push(q);
+      if (q.offset === '50') return result([message('700')]);
+      if (q.offset === '999') return result([], { total_results: 500 });
+      if (q.sort_order === 'asc') {
+        return result([message('450', { channel_id: privateId })], {
+          threads: [{ id: privateId, parent_id: scope.channelId, type: 12 }],
+        });
+      }
+      return result([message('500')]);
+    }),
+  });
+  assert.deepEqual(await search.boundary({ ...scope, offset: 50, order: 'desc' }), {
+    id: '700', excluded: false, total: 1,
+  });
+  assert.deepEqual(await search.boundary({ ...scope, offset: 999, order: 'desc' }), {
+    id: null, excluded: false, total: 500,
+  });
+  assert.deepEqual(await search.boundary({ ...scope, order: 'asc' }), {
+    id: null, excluded: true, total: 1,
+  });
+  assert.equal(seen[0].limit, '1');
+  assert.equal(seen[0].offset, '50');
+  assert.equal(seen[2].sort_order, 'asc');
+  await assert.rejects(search.boundary({ ...scope, offset: 9976 }), { code: 'QA_SEARCH_INPUT' });
+});

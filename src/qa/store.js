@@ -72,24 +72,38 @@ function initialize(db, defaults, decryptLegacy) {
     db.prepare('INSERT OR REPLACE INTO settings VALUES (1,?)').run(JSON.stringify(data));
     Object.assign(config, data);
   }
+  function writeMessages(next, scope, page, parentId, supplement) {
+    const parentHits = new Set(scope.parentHits);
+    for (const m of page) {
+      if (!supplement && m.channel_id !== parentId) parentHits.add(m.channel_id);
+      const ref = m.message_reference;
+      const item = { id: m.id, channelId: m.channel_id, parentId,
+        content: m.content || '', files: (m.attachments || []).map(f => f.filename),
+        replyId: ref && (!ref.channel_id || ref.channel_id === m.channel_id) ? ref.message_id : null };
+      next.count += insert.run(next.id, m.id, JSON.stringify(item)).changes;
+      if (!scope.newest || BigInt(m.id) > BigInt(scope.newest)) scope.newest = m.id;
+    }
+    if (parentHits.size) scope.parentHits = [...parentHits];
+  }
+  function clearScope(scope) {
+    scope.before = undefined;
+    scope.after = scope.newest;
+    delete scope.expected;
+    delete scope.received;
+    delete scope.primaryOnly;
+    delete scope.directCursor;
+    delete scope.threadHit;
+    delete scope.parentHits;
+    delete scope.shards;
+  }
   function savePage(job, page, parentId, { total, supplement = false, scanned, cursor } = {}) {
     const next = structuredClone(job);
     const scope = next.scopes[next.index];
     db.exec('BEGIN IMMEDIATE');
     try {
-      const parentHits = new Set(scope.parentHits);
-      for (const m of page) {
-        if (!supplement && m.channel_id !== parentId) parentHits.add(m.channel_id);
-        const ref = m.message_reference;
-        const item = { id: m.id, channelId: m.channel_id, parentId,
-          content: m.content || '', files: (m.attachments || []).map(f => f.filename),
-          replyId: ref && (!ref.channel_id || ref.channel_id === m.channel_id) ? ref.message_id : null };
-        next.count += insert.run(job.id, m.id, JSON.stringify(item)).changes;
-        if (!scope.newest || BigInt(m.id) > BigInt(scope.newest)) scope.newest = m.id;
-      }
+      writeMessages(next, scope, page, parentId, supplement);
       // Explicit thread checks must never advance the parent search cursor.
       if (!supplement && (page.length || cursor)) {
-        if (parentHits.size) scope.parentHits = [...parentHits];
         scope.expected ??= total;
         scope.received = (scope.received || 0) + (scanned ?? page.length);
         scope.before = cursor ?? page.at(-1).id;
@@ -97,14 +111,7 @@ function initialize(db, defaults, decryptLegacy) {
         if (cursor) scope.directCursor = true;
         else delete scope.directCursor;
       } else if (!supplement) {
-        scope.before = undefined;
-        scope.after = scope.newest;
-        delete scope.expected;
-        delete scope.received;
-        delete scope.primaryOnly;
-        delete scope.directCursor;
-        delete scope.threadHit;
-        delete scope.parentHits;
+        clearScope(scope);
         next.index++;
       }
       save(next);
@@ -114,6 +121,47 @@ function initialize(db, defaults, decryptLegacy) {
       db.exec('ROLLBACK');
       throw error;
     }
+  }
+  function saveShardPage(job, shardId, page, parentId, { scanned, cursor, source } = {}) {
+    const next = structuredClone(job);
+    const scope = next.scopes[next.index];
+    const shard = scope?.shards?.find(s => s.id === shardId);
+    if (!shard) throw new Error('Missing search shard');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      writeMessages(next, scope, page, parentId, false);
+      if (page.length || cursor) {
+        const delta = scanned ?? page.length;
+        shard.received = (shard.received || 0) + delta;
+        scope.received = (scope.received || 0) + delta;
+        const nextBefore = cursor ?? page.at(-1).id;
+        shard.before = nextBefore;
+        if (shard.after !== undefined && BigInt(nextBefore) <= BigInt(shard.after) + 1n) {
+          shard.done = true;
+          delete shard.directCursor;
+        } else if (cursor || (source === 'bot' && shard.source !== 'bot')) {
+          shard.directCursor = true;
+        } else {
+          delete shard.directCursor;
+        }
+      } else {
+        shard.done = true;
+        delete shard.directCursor;
+      }
+      save(next);
+      db.exec('COMMIT');
+      Object.assign(job, next);
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  function completeScope(job) {
+    const next = structuredClone(job);
+    clearScope(next.scopes[next.index]);
+    next.index++;
+    save(next);
+    Object.assign(job, next);
   }
   function prune() {
     const cutoff = Date.now() - RETENTION;
@@ -129,7 +177,7 @@ function initialize(db, defaults, decryptLegacy) {
     return db.prepare('SELECT data FROM records WHERE job=? ORDER BY length(mid),mid').all(job.id).map(r => JSON.parse(r.data));
   }
   return {
-    jobs, config, configure, save, savePage, records, prune,
+    jobs, config, configure, save, savePage, saveShardPage, completeScope, records, prune,
     session: uid => getSession.get(uid)?.token,
     setSession: (uid, token) => putSession.run(uid, token, Date.now()),
     close: () => db.close(),
