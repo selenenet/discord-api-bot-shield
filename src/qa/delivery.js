@@ -1,6 +1,6 @@
 'use strict';
 
-const { ChannelType } = require('discord.js');
+const { ChannelType, GuildPremiumTier } = require('discord.js');
 const { createHash } = require('node:crypto');
 const { renderReport } = require('./report');
 const { parseApplication } = require('./application');
@@ -101,21 +101,39 @@ async function resolveChannels(guild, job, actor) {
   return target;
 }
 
-function splitReports(data, limit = 8 * 1024 * 1024) {
-  // Avoid constructing one enormous DOM string on the Bot's event loop.
-  if (data.messages.length > 2500) {
-    const parts = [];
-    for (let i = 0; i < data.messages.length; i += 2500) {
-      parts.push(...splitReports({ ...data, messages:data.messages.slice(i, i + 2500) }, limit));
+const MiB = 1024 * 1024;
+const REPORT_LIMIT = 20 * MiB;
+const CREATE_LIMIT = 24 * MiB; // Leave room for the multipart body in the 25 MiB request.
+const BOOSTED_EDIT_LIMIT = 40 * MiB;
+const FALLBACK_LIMIT = 8 * MiB;
+function splitReports(data, limit = REPORT_LIMIT) {
+  const parts = [];
+  const currentLimit = () => parts.length ? Math.min(limit, CREATE_LIMIT) : limit;
+  function append(messages) {
+    const html = Buffer.from(renderReport({...data, messages}));
+    if (html.length <= currentLimit()) {
+      parts.push(html);
+      return;
     }
-    return parts;
+    if (messages.length < 2) throw new Notice('一条记录已超出附件限制。');
+    const mid = Math.floor(messages.length / 2);
+    append(messages.slice(0, mid));
+    append(messages.slice(mid));
   }
-  const html = Buffer.from(renderReport(data));
-  if (html.length <= limit) return [html];
-  if (data.messages.length < 2) throw new Notice('一条记录已超出附件限制。');
-  const mid = Math.floor(data.messages.length / 2);
-  return [data.messages.slice(0, mid), data.messages.slice(mid)]
-    .flatMap(messages => splitReports({ ...data, messages }, limit));
+  // Bound intermediate strings for very large histories. Only the rendered
+  // UTF-8 size is authoritative, including escaping, CSS and signed URLs.
+  let start = 0, budget = 0;
+  for (const [i, message] of data.messages.entries()) {
+    const bytes = 1024 + Buffer.byteLength(JSON.stringify(message) || '');
+    if (i > start && budget + bytes > Math.max(REPORT_LIMIT,currentLimit())) {
+      append(data.messages.slice(start, i));
+      start = i;
+      budget = 0;
+    }
+    budget += bytes;
+  }
+  append(data.messages.slice(start));
+  return parts;
 }
 
 const labels = { queued:'等待采集', running:'采集中', done:'采集完成', failed:'采集未完成', cancelled:'已停止' };
@@ -179,11 +197,11 @@ function createDelivery(guild, store) {
     if (!job.posts[0]) return;
     await write(job, await destination(job), 0, summary(guild, job));
   }
-  async function publish(job, signal, actor) {
+  async function upload(job, signal, actor, limit) {
     const target = await destination(job, actor, true);
     signal.throwIfAborted();
     const reports = splitReports({ guildId: guild.id, userId: job.userId,
-      applicationId: job.applicationId, messages: store.records(job) });
+      applicationId: job.applicationId, messages: store.records(job) }, limit);
     // One bounded file per upload. Only mark the first post complete after
     // all continuations succeeded, and reuse their IDs on retry.
     for (let step = 1; step <= reports.length; step++) {
@@ -193,6 +211,43 @@ function createDelivery(guild, store) {
       const content = i ? '答疑记录 · ' + job.applicationId : summary(guild, { ...job, state: 'done' });
       const part = reports.length > 1 ? ' · 第 ' + (i + 1) + '/' + reports.length + ' 份' : '';
       await write(job, target, i, content + part, files, actor && i ? signal : undefined);
+      if (job.retired?.includes(i)) {
+        job.retired = job.retired.filter(index => index !== i);
+        store.save(job);
+      }
+    }
+    // Keep old parts intact until the replacement is accepted. A failed
+    // cleanup can be retried on the next update without reposting the files.
+    for (let j = reports.length; j < job.posts.length; j++) {
+      if (!job.posts[j] || job.retired?.includes(j)) continue;
+      signal.throwIfAborted();
+      try {
+        await write(job, target, j, '答疑记录已合并，请查看最新报告。', []);
+      } catch (error) {
+        if (error.status !== 404 || error.code !== 10008) {
+          job.notice = '新版已投递，部分旧分卷未能标记为合并，请以新版为准。';
+          continue;
+        }
+        job.posts[j] = null;
+      }
+      (job.retired ??= []).push(j);
+      store.save(job);
+    }
+  }
+  async function publish(job, signal, actor) {
+    const limits = guild.premiumTier === GuildPremiumTier.Tier3
+      ? [...(job.posts[0] ? [BOOSTED_EDIT_LIMIT] : []), CREATE_LIMIT, FALLBACK_LIMIT]
+      : [REPORT_LIMIT, FALLBACK_LIMIT];
+    for (const [index,limit] of limits.entries()) {
+      if (job.reportLimit && limit > job.reportLimit) continue;
+      try {
+        return await upload(job, signal, actor, limit);
+      } catch (error) {
+        if (!limits[index+1] || (error.status !== 413 && error.code !== 40005)) throw error;
+        signal.throwIfAborted();
+        job.reportLimit = limits[index+1];
+        store.save(job);
+      }
     }
   }
   async function begin(job, actor, signal) {

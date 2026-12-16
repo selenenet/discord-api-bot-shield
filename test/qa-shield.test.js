@@ -217,6 +217,106 @@ test('only the owner can test connections, using their own ID and a readable con
   assert.equal(store.jobs.length,0);
 });
 
+test('five thousand answers can share one HTML report, larger ones split by rendered size',()=>{
+  const messages=Array.from({length:5000},(_,i)=>({
+    id:String(1500000000000000000n+BigInt(i)),channelId:defaults.channels[0],content:'答'.repeat(300),
+  }));
+  const data={guildId:gid,userId,applicationId:'demo5000',messages};
+  const parts=splitReports(data);
+  assert.equal(parts.length,1);
+  assert.ok(parts[0].length>8*1024*1024 && parts[0].length<=20*1024*1024);
+  assert.ok(parts[0].includes(messages[4999].id));
+  const more=splitReports({...data,messages:messages.map(m=>({...m,content:'答'.repeat(1200)}))});
+  assert.ok(more.length>1 && more.every(b=>b.length<=20*1024*1024));
+});
+
+test('an upload size rejection retries once with smaller files and reuses the review post',async t=>{
+  const store=memory(t);
+  const everyone={}, files=[], edited=[];
+  const channel={id:defaults.review,guildId:gid,type:ChannelType.GuildText,
+    permissionsFor:m=>({has:()=>m!==everyone && m?.user?.id!==userId}),
+    send:async p=>{files.push(p.files[0].attachment.length);return {id:'next'};},
+    messages:{edit:async (id,p)=>{
+      edited.push(id);
+      if (p.files[0].attachment.length>8*1024*1024) throw Object.assign(new Error(),{status:413});
+      files.push(p.files[0].attachment.length);
+    }}};
+  const g={...guild,roles:{...guild.roles,everyone},channels:{fetch:async id=>({...channel,id})}};
+  const job={id:'demo',review:channel.id,userId,applicationId:'demo',scopes:[],posts:['original']};
+  const delivery=createDelivery(g,{...store,records:()=>Array.from({length:1000},(_,i)=>({
+    id:String(1500000000000000000n+BigInt(i)),channelId:defaults.channels[0],content:'答'.repeat(3000),
+  }))});
+  await delivery.publish(job,new AbortController().signal);
+  assert.deepEqual(edited,['original','original']);
+  assert.equal(files.length,2);
+  assert.ok(files.every(n=>n<=8*1024*1024));
+  assert.equal(job.reportLimit,8*1024*1024);
+  // A refresh after upgrading from a smaller cap supersedes old attachments.
+  delete job.reportLimit;
+  const updates=[];
+  channel.messages.edit=async id=>{updates.push(id);throw Object.assign(new Error(),{status:500});};
+  await assert.rejects(delivery.publish(job,new AbortController().signal),{status:500});
+  assert.deepEqual(updates,['original']);
+  updates.length=0;
+  channel.messages.edit=async (id,p)=>updates.push([id,p.attachments,p.files.length]);
+  await delivery.publish(job,new AbortController().signal);
+  assert.deepEqual(updates,[['original',[],1],['next',[],0]]);
+  assert.deepEqual(job.posts,['original','next']);
+  job.reportLimit=8*1024*1024;
+  await delivery.publish(job,new AbortController().signal);
+  assert.deepEqual(updates.slice(-2),[['next',[],1],['original',[],1]]);
+  assert.deepEqual(job.retired,[]);
+});
+
+test('Tier 3 tries a larger progress edit, then caps all new messages and retries on a size rejection', async t=>{
+  const store=memory(t);
+  const everyone={}, sends=[], edits=[];
+  const MiB=1024*1024;
+  const channel={id:defaults.review,guildId:gid,type:ChannelType.GuildText,
+    permissionsFor:m=>({has:()=>m!==everyone && m?.user?.id!==userId}),
+    send:async p=>{sends.push(p.files[0].attachment.length);return {id:'continuation'};},
+    messages:{edit:async (id,p)=>{
+      edits.push(p.files[0].attachment.length);
+      if (edits.length===1) throw Object.assign(new Error(),{code:40005});
+    }}};
+  const g={...guild,premiumTier:3,roles:{...guild.roles,everyone},channels:{fetch:async id=>({...channel,id})}};
+  const job={id:'demo',review:channel.id,userId,applicationId:'demo',scopes:[],posts:['first']};
+  const content='答'.repeat(3800);
+  const delivery=createDelivery(g,{...store,records:()=>Array.from({length:2400},(_,i)=>({
+    id:String(1500000000000000000n+BigInt(i)),channelId:defaults.channels[0],content,
+  }))});
+  await delivery.publish(job,new AbortController().signal);
+  assert.ok(edits[0]>25*MiB && edits[0]<=40*MiB);
+  assert.equal(edits.length,2);
+  assert.equal(job.reportLimit,24*MiB);
+  assert.ok(edits[1]<=24*MiB && sends.length>0 && sends.every(n=>n<=24*MiB));
+});
+
+test('only confirmed Discord attachment paths are cached, with the original filename positions',t=>{
+  const store=memory(t);
+  const channelId=defaults.channels[0],id='1500000000000000000';
+  const url='https://cdn.discordapp.com/attachments/'+channelId+'/'+id+'/photo.png?ex=ff&is=00&hm=012abc';
+  const file={id,filename:'photo.png',url,content_type:'image/png'};
+  const unsafe=[url.replace(channelId,userId),url.replace(id,userId),url.replace('.com/','.com.example/'),
+    url.replace('photo.png','%2Fother.png'),url+'&token=private','javascript:alert(1)'];
+  const job={id:'test',index:0,count:0,scopes:[{channelId}]};
+  store.save(job);
+  store.savePage(job,[{...hit('1500000000000000001'),attachments:[
+    ...unsafe.map(url=>({...file,url})),file,
+    {...file,filename:'test.zip',url:url.replace('photo.png','test.zip'),content_type:'application/zip'},
+  ]}],channelId);
+  const [item]=store.records(job);
+  assert.deepEqual(item.media.slice(0,-2),unsafe.map(()=>null));
+  assert.deepEqual(item.media.at(-2),{id,url,image:true});
+  assert.equal(item.media.at(-1).image,false);
+  assert.equal(item.files.at(-1),'test.zip');
+  assert.doesNotMatch(JSON.stringify(item),/private|javascript|example/);
+  const renewed=url.replace('ex=ff','ex=ffff');
+  store.savePage(job,[{...hit(item.id),attachments:[{...file,url:renewed}]}],channelId);
+  assert.equal(store.records(job)[0].media[0].url,renewed);
+  assert.equal(job.count,1);
+});
+
 test('large attachments split into self-contained reports',()=>{
   const data = {guildId:gid,userId,applicationId:'abcd1234ef56',messages:[1,2,3].map(n=>({
     id:'12000000000000000'+n,channelId:defaults.channels[0],content:'abc'.repeat(1000),

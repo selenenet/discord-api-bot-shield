@@ -1,5 +1,7 @@
 'use strict';
 
+const { safeMedia } = require('./attachments');
+
 const DISCORD_EPOCH = 1420070400000n;
 const MAX_UINT64 = 18446744073709551615n;
 const CST_OFFSET_MS = 8 * 60 * 60 * 1000;
@@ -79,9 +81,21 @@ function normalizeMessage(raw, index) {
   const parentId = parseSnowflake(raw.parentId);
   const replyId = parseSnowflake(raw.replyId);
   const content = typeof raw.content === 'string' ? raw.content.replace(/\0/g, '') : '';
-  const files = Array.isArray(raw.files)
-    ? raw.files.map(normalizeFileName).filter(Boolean)
-    : [];
+  const rawFiles = Array.isArray(raw.files) ? raw.files : [];
+  const rawMedia = Array.isArray(raw.media) ? raw.media : null;
+  const files = [];
+  const attachments = [];
+  for (let i = 0; i < rawFiles.length; i += 1) {
+    const name = normalizeFileName(rawFiles[i]);
+    if (!name) {
+      continue;
+    }
+    const verified = rawMedia && channelId
+      ? safeMedia(rawMedia[i], channelId)
+      : null;
+    files.push(name);
+    attachments.push({ name, media: verified });
+  }
   const timestampMs = id ? snowflakeToTimestampMs(id) : null;
   const time = formatTimestampCn(timestampMs);
 
@@ -94,6 +108,7 @@ function normalizeMessage(raw, index) {
     replyId,
     content,
     files,
+    attachments,
     timestampMs,
     time,
   };
@@ -162,7 +177,7 @@ function renderMessageCard(msg, seq, ctx) {
     : '<span class="msg-id is-missing">无有效消息ID</span>';
 
   const jumpLink = jumpUrl
-    ? `<a class="msg-link" href="${jumpUrl}" target="_blank" rel="noopener noreferrer" title="在 Discord 中打开原消息">原消息 ↗</a>`
+    ? `<a class="msg-link" href="${jumpUrl}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" title="在 Discord 中打开原消息">原消息 ↗</a>`
     : '';
 
   let replyHtml = '';
@@ -171,7 +186,7 @@ function renderMessageCard(msg, seq, ctx) {
       ? `<a class="reply-jump" href="#m-${msg.replyId}" data-jump-id="${msg.replyId}">跳至本记录 #${msg.replyId}</a>`
       : `<span class="reply-outside">引用消息 #${msg.replyId}（不在本导出记录中）</span>`;
     const externalJump = replyUrl
-      ? `<a class="reply-ext" href="${replyUrl}" target="_blank" rel="noopener noreferrer">原引用 ↗</a>`
+      ? `<a class="reply-ext" href="${replyUrl}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">原引用 ↗</a>`
       : '';
     replyHtml = `<div class="msg-reply"><span class="reply-label">回复</span>${innerJump}${externalJump}</div>`;
   }
@@ -181,11 +196,45 @@ function renderMessageCard(msg, seq, ctx) {
     : '<div class="msg-body is-empty" data-empty="1">（无文字内容）</div>';
 
   let filesHtml = '';
-  if (msg.files.length > 0) {
-    const items = msg.files
-      .map((name) => `<li class="file-chip"><span class="file-tag">附件</span><span class="file-name">${escapeHtml(name)}</span></li>`)
+  if (msg.attachments.length > 0) {
+    const hasAnyMedia = msg.attachments.some((att) => Boolean(att.media));
+    const items = msg.attachments
+      .map((att) => {
+        const safeName = escapeHtml(att.name);
+        if (!att.media) {
+          return `<li class="file-chip"><span class="file-tag">附件</span><span class="file-name">${safeName}</span></li>`;
+        }
+        const safeUrl = escapeHtml(att.media.url);
+        if (att.media.image) {
+          return [
+            '<li class="file-chip file-chip-image">',
+            '<div class="file-chip-row">',
+            '<span class="file-tag">图片</span>',
+            `<span class="file-name">${safeName}</span>`,
+            '<span class="file-actions">',
+            `<button type="button" class="file-action-btn" data-preview-url="${safeUrl}" data-preview-name="${safeName}" aria-expanded="false">加载预览</button>`,
+            `<a class="file-action-link" href="${safeUrl}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" title="在新标签页打开原文件">原文件 ↗</a>`,
+            '</span>',
+            '</div>',
+            '<div class="file-preview is-hidden" data-preview-box="1"></div>',
+            '</li>',
+          ].join('');
+        }
+        return [
+          '<li class="file-chip file-chip-has-media">',
+          '<div class="file-chip-row">',
+          '<span class="file-tag">附件</span>',
+          `<span class="file-name">${safeName}</span>`,
+          '<span class="file-actions">',
+          `<a class="file-action-link" href="${safeUrl}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" title="在新标签页打开原文件（若链接过期请前往原消息查看）">原文件 ↗</a>`,
+          '</span>',
+          '</div>',
+          '</li>',
+        ].join('');
+      })
       .join('');
-    filesHtml = `<ul class="msg-files" aria-label="附件文件名">${items}</ul>`;
+    const listLabel = hasAnyMedia ? '附件列表' : '附件文件名';
+    filesHtml = `<ul class="msg-files" aria-label="${listLabel}">${items}</ul>`;
   }
 
   return [
@@ -336,6 +385,8 @@ body {
 .field select:focus,
 .btn:focus-visible,
 .chip:focus-visible,
+.file-action-btn:focus-visible,
+.file-preview-zoom:focus-visible,
 a:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
@@ -564,6 +615,181 @@ a:focus-visible {
   word-break: break-all;
   overflow-wrap: anywhere;
 }
+.file-chip-has-media,
+.file-chip-image {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+.file-chip-image.is-expanded {
+  flex: 1 1 100%;
+}
+.file-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+.file-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.file-action-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--accent);
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.file-action-btn:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.file-action-link,
+.file-error-link {
+  color: var(--accent);
+  text-decoration: none;
+  font-size: 0.75rem;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.file-action-link:hover,
+.file-error-link:hover {
+  text-decoration: underline;
+}
+.file-preview {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+}
+.file-preview-status,
+.file-preview-hint {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+.file-preview-zoom {
+  display: inline-block;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  cursor: zoom-in;
+  max-width: 100%;
+  overflow: hidden;
+  line-height: 0;
+}
+.file-preview-zoom:hover {
+  border-color: var(--accent);
+}
+.file-preview-img {
+  display: block;
+  max-width: min(100%, 420px);
+  max-height: 320px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+.file-preview-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface);
+  font-size: 0.8125rem;
+  color: var(--text-muted);
+}
+.lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.lightbox-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.72);
+}
+.lightbox-dialog {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  max-width: min(94vw, 1100px);
+  max-height: 92vh;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  overflow: hidden;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.35);
+}
+.lightbox-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.lightbox-title {
+  font-family: var(--mono);
+  font-size: 0.8125rem;
+  word-break: break-all;
+  overflow-wrap: anywhere;
+}
+.lightbox-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.lightbox-link {
+  text-decoration: none;
+  color: var(--accent);
+}
+.lightbox-body {
+  padding: 12px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: 240px;
+  min-height: 140px;
+  background: var(--bg);
+}
+.lightbox-img {
+  display: block;
+  max-width: 100%;
+  max-height: calc(92vh - 96px);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
 mark.kw {
   background: var(--highlight);
   color: inherit;
@@ -615,9 +841,12 @@ mark.kw {
   .field input, .field select { font-size: 1rem; }
   .msg { padding: 11px 12px; }
   .pager { justify-content: center; }
+  .file-preview-img { max-width: 100%; }
+  .lightbox { padding: 8px; }
+  .lightbox-dialog { max-width: 100%; max-height: 94vh; }
 }
 @media print {
-  .controls, .pager { display: none !important; }
+  .controls, .pager, .lightbox, .file-actions { display: none !important; }
   body { background: #fff; color: #000; }
   .msg { break-inside: avoid; border-color: #ccc; }
 }
@@ -648,6 +877,216 @@ const CLIENT_SCRIPT = `
   var btnPrev = document.getElementById('btn-prev');
   var btnNext = document.getElementById('btn-next');
   var btnLast = document.getElementById('btn-last');
+  var lightboxEl = document.getElementById('media-lightbox');
+  var lightboxTitleEl = document.getElementById('lightbox-title');
+  var lightboxOpenEl = document.getElementById('lightbox-open');
+  var lightboxJumpEl = document.getElementById('lightbox-jump');
+  var lightboxBodyEl = document.getElementById('lightbox-body');
+  var lightboxCloseBtn = document.getElementById('lightbox-close');
+  var lightboxTriggerEl = null;
+
+  function isAllowedMediaUrl(url) {
+    try {
+      var parsed = new URL(url);
+      return parsed.protocol === 'https:' && parsed.host === ['cdn', 'discordapp', 'com'].join('.') &&
+        !parsed.username && !parsed.password && parsed.pathname.startsWith('/attachments/');
+    } catch {
+      return false;
+    }
+  }
+
+  function isAllowedJumpUrl(url) {
+    return /^https:\\/\\/discord\\.com\\/channels\\/\\d+\\/\\d+\\/\\d+$/.test(url);
+  }
+
+  function getCardJumpUrl(node) {
+    var card = node && typeof node.closest === 'function' ? node.closest('article.msg') : null;
+    if (!card) return '';
+    var link = card.querySelector('.msg-link');
+    var href = link ? link.getAttribute('href') : '';
+    return isAllowedJumpUrl(href) ? href : '';
+  }
+
+  function createSafeExternalLink(cls, url, text) {
+    var a = document.createElement('a');
+    a.className = cls;
+    a.setAttribute('href', url);
+    a.setAttribute('target', '_blank');
+    a.setAttribute('rel', 'noopener noreferrer');
+    a.setAttribute('referrerpolicy', 'no-referrer');
+    a.textContent = text;
+    return a;
+  }
+
+  function renderPreviewError(box, jumpUrl, allowRetry) {
+    clearChildren(box);
+    var errBox = document.createElement('div');
+    errBox.className = 'file-preview-error';
+    var msgSpan = document.createElement('span');
+    msgSpan.textContent = '图片加载失败，链接可能已过期或无法访问。';
+    errBox.appendChild(msgSpan);
+    if (jumpUrl) {
+      errBox.appendChild(createSafeExternalLink('file-error-link', jumpUrl, '前往原消息查看 ↗'));
+    } else {
+      var fallbackSpan = document.createElement('span');
+      fallbackSpan.textContent = '请前往 Discord 原消息查看。';
+      errBox.appendChild(fallbackSpan);
+    }
+    if (allowRetry) {
+      var retryBtn = document.createElement('button');
+      retryBtn.setAttribute('type', 'button');
+      retryBtn.className = 'file-action-btn';
+      retryBtn.setAttribute('data-preview-retry', '1');
+      retryBtn.textContent = '重试';
+      errBox.appendChild(retryBtn);
+    }
+    box.appendChild(errBox);
+  }
+
+  function setLinkHref(el, url) {
+    if (!el) return;
+    if (url) {
+      el.setAttribute('href', url);
+      el.classList.remove('is-hidden');
+    } else {
+      if (typeof el.removeAttribute === 'function') {
+        el.removeAttribute('href');
+      } else {
+        el.setAttribute('href', '');
+      }
+      el.classList.add('is-hidden');
+    }
+  }
+
+  function closeLightbox() {
+    if (!lightboxEl || lightboxEl.classList.contains('is-hidden')) return;
+    lightboxEl.classList.add('is-hidden');
+    if (lightboxBodyEl) clearChildren(lightboxBodyEl);
+    setLinkHref(lightboxOpenEl, '');
+    setLinkHref(lightboxJumpEl, '');
+    var prev = lightboxTriggerEl;
+    lightboxTriggerEl = null;
+    if (prev && typeof prev.focus === 'function') {
+      prev.focus();
+    }
+  }
+
+  function openLightbox(url, name, jumpUrl, triggerEl) {
+    if (!lightboxEl || !lightboxBodyEl || !isAllowedMediaUrl(url)) return;
+    lightboxTriggerEl = triggerEl || null;
+    if (lightboxTitleEl) lightboxTitleEl.textContent = name || '图片预览';
+    setLinkHref(lightboxOpenEl, url);
+    setLinkHref(lightboxJumpEl, isAllowedJumpUrl(jumpUrl) ? jumpUrl : '');
+    clearChildren(lightboxBodyEl);
+
+    var img = document.createElement('img');
+    img.className = 'lightbox-img';
+    img.setAttribute('referrerpolicy', 'no-referrer');
+    img.referrerPolicy = 'no-referrer';
+    img.setAttribute('decoding', 'async');
+    img.setAttribute('alt', name || '附件图片');
+    img.alt = name || '附件图片';
+    img.addEventListener('error', function () {
+      if (img.parentNode !== lightboxBodyEl || lightboxEl.classList.contains('is-hidden')) return;
+      renderPreviewError(lightboxBodyEl, isAllowedJumpUrl(jumpUrl) ? jumpUrl : '', false);
+    });
+    img.setAttribute('src', url);
+    lightboxBodyEl.appendChild(img);
+
+    lightboxEl.classList.remove('is-hidden');
+    if (lightboxCloseBtn && typeof lightboxCloseBtn.focus === 'function') {
+      lightboxCloseBtn.focus();
+    }
+  }
+
+  function loadPreview(chip, previewBtn, box) {
+    var url = previewBtn.getAttribute('data-preview-url') || '';
+    var name = previewBtn.getAttribute('data-preview-name') || '附件图片';
+    var jumpUrl = getCardJumpUrl(chip);
+
+    box.classList.remove('is-hidden');
+    chip.classList.add('is-expanded');
+    previewBtn.setAttribute('aria-expanded', 'true');
+    previewBtn.textContent = '收起预览';
+
+    if (!isAllowedMediaUrl(url)) {
+      box.setAttribute('data-preview-state', 'error');
+      renderPreviewError(box, jumpUrl, false);
+      return;
+    }
+
+    box.setAttribute('data-preview-state', 'loading');
+    clearChildren(box);
+
+    var status = document.createElement('div');
+    status.className = 'file-preview-status';
+    status.textContent = '正在加载图片预览…';
+    box.appendChild(status);
+
+    var zoomBtn = document.createElement('button');
+    zoomBtn.setAttribute('type', 'button');
+    zoomBtn.className = 'file-preview-zoom is-hidden';
+    zoomBtn.setAttribute('data-zoom-trigger', '1');
+    zoomBtn.setAttribute('data-zoom-url', url);
+    zoomBtn.setAttribute('data-zoom-name', name);
+    zoomBtn.setAttribute('title', '点击放大查看');
+
+    var img = document.createElement('img');
+    img.className = 'file-preview-img';
+    img.setAttribute('referrerpolicy', 'no-referrer');
+    img.referrerPolicy = 'no-referrer';
+    img.setAttribute('decoding', 'async');
+    img.setAttribute('alt', name);
+    img.alt = name;
+
+    img.addEventListener('load', function () {
+      if (img.parentNode !== zoomBtn || zoomBtn.parentNode !== box) return;
+      box.setAttribute('data-preview-state', 'loaded');
+      if (status.parentNode === box) box.removeChild(status);
+      zoomBtn.classList.remove('is-hidden');
+      var hint = document.createElement('div');
+      hint.className = 'file-preview-hint';
+      hint.textContent = '点击图片可放大查看';
+      box.appendChild(hint);
+    });
+
+    img.addEventListener('error', function () {
+      if (img.parentNode !== zoomBtn || zoomBtn.parentNode !== box) return;
+      box.setAttribute('data-preview-state', 'error');
+      renderPreviewError(box, jumpUrl, true);
+      if (box.classList.contains('is-hidden')) {
+        previewBtn.textContent = '重新加载';
+      }
+    });
+
+    zoomBtn.appendChild(img);
+    box.appendChild(zoomBtn);
+    img.setAttribute('src', url);
+  }
+
+  function togglePreview(previewBtn) {
+    var chip = previewBtn.closest('.file-chip');
+    if (!chip) return;
+    var box = chip.querySelector('.file-preview');
+    if (!box) return;
+    var stateVal = box.getAttribute('data-preview-state') || '';
+    var isHidden = box.classList.contains('is-hidden');
+    if (!isHidden) {
+      box.classList.add('is-hidden');
+      chip.classList.remove('is-expanded');
+      previewBtn.setAttribute('aria-expanded', 'false');
+      previewBtn.textContent = stateVal === 'error' ? '重新加载' : '显示预览';
+      return;
+    }
+    if (stateVal === 'loaded' || stateVal === 'loading') {
+      box.classList.remove('is-hidden');
+      chip.classList.add('is-expanded');
+      previewBtn.setAttribute('aria-expanded', 'true');
+      previewBtn.textContent = '收起预览';
+      return;
+    }
+    loadPreview(chip, previewBtn, box);
+  }
 
   var cards = Array.prototype.slice.call(listEl.querySelectorAll('article.msg'));
   var allItems = cards.map(function (el) {
@@ -1200,8 +1639,55 @@ const CLIENT_SCRIPT = `
       state.page = 1;
       setNotice('');
       render();
+      return;
+    }
+
+    var previewBtn = target.closest('[data-preview-url]');
+    if (previewBtn) {
+      togglePreview(previewBtn);
+      return;
+    }
+
+    var retryBtn = target.closest('[data-preview-retry]');
+    if (retryBtn) {
+      var retryChip = retryBtn.closest('.file-chip');
+      if (retryChip) {
+        var origBtn = retryChip.querySelector('[data-preview-url]');
+        var retryBox = retryChip.querySelector('.file-preview');
+        if (origBtn && retryBox) {
+          loadPreview(retryChip, origBtn, retryBox);
+        }
+      }
+      return;
+    }
+
+    var zoomBtn = target.closest('[data-zoom-trigger]');
+    if (zoomBtn) {
+      openLightbox(
+        zoomBtn.getAttribute('data-zoom-url') || '',
+        zoomBtn.getAttribute('data-zoom-name') || '',
+        getCardJumpUrl(zoomBtn),
+        zoomBtn
+      );
     }
   });
+
+  if (lightboxEl) {
+    lightboxEl.addEventListener('click', function (ev) {
+      var t = ev.target;
+      if (t && typeof t.closest === 'function' && t.closest('[data-lightbox-close]')) {
+        closeLightbox();
+      }
+    });
+  }
+
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('keydown', function (ev) {
+      if (ev && ev.key === 'Escape') {
+        closeLightbox();
+      }
+    });
+  }
 
   buildParentOptions();
   buildChannelOptions();
@@ -1258,6 +1744,29 @@ function renderReport(input) {
     .map((msg, seq) => renderMessageCard(msg, seq, ctx))
     .join('');
 
+  const hasPreviewImages = normalized.some((msg) => msg.attachments.some((att) => Boolean(att.media && att.media.image)));
+  const cspContent = hasPreviewImages
+    ? "default-src 'none'; img-src https://cdn.discordapp.com; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none';"
+    : "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none';";
+  const lightboxHtml = hasPreviewImages
+    ? [
+      '<div id="media-lightbox" class="lightbox is-hidden" role="dialog" aria-modal="true" aria-label="图片放大预览">',
+      '<div class="lightbox-backdrop" data-lightbox-close="1"></div>',
+      '<div class="lightbox-dialog">',
+      '<div class="lightbox-head">',
+      '<span id="lightbox-title" class="lightbox-title"></span>',
+      '<div class="lightbox-actions">',
+      '<a id="lightbox-open" class="btn lightbox-link is-hidden" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">原文件 ↗</a>',
+      '<a id="lightbox-jump" class="btn lightbox-link is-hidden" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">原消息 ↗</a>',
+      '<button type="button" id="lightbox-close" class="btn" data-lightbox-close="1">关闭</button>',
+      '</div>',
+      '</div>',
+      '<div id="lightbox-body" class="lightbox-body"></div>',
+      '</div>',
+      '</div>',
+    ].join('\n')
+    : '';
+
   const pageTitle = applicationId
     ? `答疑记录查阅 · 申请 #${applicationId}`
     : '答疑记录查阅报告';
@@ -1271,7 +1780,7 @@ function renderReport(input) {
     '<meta charset="utf-8">',
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
     '<meta name="referrer" content="no-referrer">',
-    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; script-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\';">',
+    `<meta http-equiv="Content-Security-Policy" content="${cspContent}">`,
     `<title>${pageTitle}</title>`,
     `<style>${CSS}</style>`,
     '</head>',
@@ -1350,10 +1859,11 @@ function renderReport(input) {
     '</div>',
     '</nav>',
     '</div>',
+    lightboxHtml,
     `<script>${CLIENT_SCRIPT}</script>`,
     '</body>',
     '</html>',
-  ].join('\n');
+  ].filter(Boolean).join('\n');
 }
 
 module.exports = {

@@ -203,6 +203,14 @@ function createHarnessFromHtml(html, initialHash = '') {
   reg('btn-prev', 'button');
   reg('btn-next', 'button');
   reg('btn-last', 'button');
+  if (html.includes('id="media-lightbox"')) {
+    reg('media-lightbox','div').className='lightbox is-hidden';
+    reg('lightbox-title','span');
+    reg('lightbox-open','a');
+    reg('lightbox-jump','a');
+    reg('lightbox-body','div');
+    reg('lightbox-close','button').setAttribute('data-lightbox-close','1');
+  }
 
   const articleRegex = /<article\s+([^>]+)>([\s\S]*?)<\/article>/g;
   let m;
@@ -228,6 +236,19 @@ function createHarnessFromHtml(html, initialHash = '') {
       fileEl.className = 'file-name';
       fileEl.textContent = unescapeHtml(fm[1]);
       art.appendChild(fileEl);
+    }
+    for (const button of inner.matchAll(/<button [^>]*data-preview-url="([^"]+)"[^>]*>/g)) {
+      const chip=art.appendChild(new MiniNode('li'));
+      chip.className='file-chip';
+      const toggle=chip.appendChild(new MiniNode('button'));
+      toggle.setAttribute('data-preview-url',unescapeHtml(button[1]));
+      chip.appendChild(new MiniNode('div')).className='file-preview is-hidden';
+    }
+    const original=inner.match(/class="msg-link" href="([^"]+)"/);
+    if (original) {
+      const link=art.appendChild(new MiniNode('a'));
+      link.className='msg-link';
+      link.setAttribute('href',original[1]);
     }
     const jumpMatch = inner.match(/<a class="reply-jump"[^>]*data-jump-id="(\d+)"[^>]*>/);
     if (jumpMatch) {
@@ -257,7 +278,7 @@ function createHarnessFromHtml(html, initialHash = '') {
   };
 
   const scriptCode = extractInlineScript(html);
-  const sandbox = { document, window, location, history, console };
+  const sandbox = { document, window, location, history, console, URL };
   vm.runInNewContext(scriptCode, sandbox, { filename: 'qa-report-inline.js' });
 
   return {
@@ -354,6 +375,43 @@ test('renders Discord original links, in-report and out-of-report reply jumps, a
   assert.ok(html.includes('<span class="file-name">network_diagram.png</span>'));
   assert.doesNotMatch(html, /<img\b/i);
   assert.doesNotMatch(html, /error-log\.txt"[^>]*>/i);
+});
+
+test('attachment previews load only on demand, keep a Discord fallback and revalidate cached links', () => {
+  const channelId='300000000000000001', guildId='100000000000000001';
+  const id='1500000000000000100', fileId='1500000000000000101';
+  const root='https://cdn.discordapp.com/attachments/'+channelId+'/';
+  const url=root+fileId+"/it's.png?ex=ab&is=cd&hm=0123";
+  const zipId='1500000000000000102', zip=root+zipId+'/trace.zip?ex=aa&is=bb&hm=1234';
+  const data={guildId,userId:'200000000000000002',applicationId:'example',messages:[{
+    id, parentId:channelId, channelId,content:'测试',files:['photo.png','trace.zip','broken.jpeg','older.png'],
+    media:[{id:fileId,url,image:true},{id:zipId,url:zip,image:false},
+      {id:fileId,url:url.replace('cdn.discordapp.com','untrusted.example'),image:true},null],
+  }]};
+  const html=renderReport(data);
+  assert.match(html,/img-src https:\/\/cdn\.discordapp\.com/);
+  assert.ok(unescapeHtml(html).includes(url));
+  assert.ok(unescapeHtml(html).includes('href="'+zip+'"'));
+  assert.ok(html.includes('https://discord.com/channels/'+guildId+'/'+channelId+'/'+id));
+  assert.doesNotMatch(html,/<img\b[^>]*\ssrc\s*=|untrusted\.example|<iframe\b|<video\b|<object\b/i);
+  assert.match(html,/broken\.jpeg/);
+  assert.match(html,/older\.png/);
+  const {listEl,byId}=createHarnessFromHtml(html);
+  const click=target=>listEl.dispatch('click',{target});
+  assert.equal(listEl.querySelector('img'),null);
+  click(listEl.querySelector('[data-preview-url]'));
+  const preview=listEl.querySelector('img');
+  assert.equal(preview.getAttribute('src'),url);
+  assert.equal(preview.getAttribute('referrerpolicy'),'no-referrer');
+  preview.dispatch('error');
+  assert.match(listEl.querySelector('.file-preview').textContent,/过期/);
+  click(listEl.querySelector('[data-preview-retry]'));
+  const reloaded=listEl.querySelector('img');
+  reloaded.dispatch('load');
+  click(reloaded);
+  assert.equal(byId['lightbox-body'].querySelector('img').getAttribute('src'),url);
+  byId['media-lightbox'].dispatch('click',{target:byId['lightbox-close']});
+  assert.equal(byId['lightbox-body'].querySelector('img'),null);
 });
 
 test('prevents XSS, script tag breakout, hostile IDs, and never leaks raw chat metadata', () => {

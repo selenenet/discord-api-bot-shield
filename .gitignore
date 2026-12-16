@@ -1,6 +1,10 @@
 .env
 .env.*
 !.env.example
+# Private deployment files may be copied into the Bot directory.
+qa-setup-plain.cjs
+qa-setup.cjs
+qa-unlock.txt
 node_modules/
 data/
 *.log

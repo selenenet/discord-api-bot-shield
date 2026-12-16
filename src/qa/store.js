@@ -1,5 +1,6 @@
 'use strict';
 const { DatabaseSync } = require('node:sqlite');
+const { safeMedia } = require('./attachments');
 const { mkdirSync, chmodSync } = require('node:fs');
 const path = require('node:path');
 
@@ -60,6 +61,8 @@ function initialize(db, defaults, decryptLegacy) {
   const config = { ...structuredClone(defaults), ...(row ? JSON.parse(row.data) : {}), parliament:defaults.parliament };
   const put = db.prepare('INSERT INTO jobs VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET updated=excluded.updated,data=excluded.data');
   const insert = db.prepare('INSERT OR IGNORE INTO records VALUES (?,?,?)');
+  const refreshMedia = db.prepare(`UPDATE records SET data=json_set(data,'$.files',json(?),'$.media',json(?))
+    WHERE job=? AND mid=? AND json_extract(data,'$.channelId')=?`);
   const getSession = db.prepare('SELECT token FROM sessions WHERE uid=?');
   const putSession = db.prepare('INSERT OR REPLACE INTO sessions VALUES (?,?,?)');
   const jobs = db.prepare('SELECT data FROM jobs ORDER BY rowid').all().map(r => JSON.parse(r.data));
@@ -77,10 +80,17 @@ function initialize(db, defaults, decryptLegacy) {
     for (const m of page) {
       if (!supplement && m.channel_id !== parentId) parentHits.add(m.channel_id);
       const ref = m.message_reference;
+      const attachments = Array.isArray(m.attachments) ? m.attachments : [];
+      const media = attachments.map(f => safeMedia(f, m.channel_id));
       const item = { id: m.id, channelId: m.channel_id, parentId,
-        content: m.content || '', files: (m.attachments || []).map(f => f.filename),
+        content: m.content || '', files: attachments.map(f => f?.filename),
+        ...(media.some(Boolean) ? {media} : {}),
         replyId: ref && (!ref.channel_id || ref.channel_id === m.channel_id) ? ref.message_id : null };
-      next.count += insert.run(next.id, m.id, JSON.stringify(item)).changes;
+      const added = insert.run(next.id, m.id, JSON.stringify(item)).changes;
+      if (!added && item.media) {
+        refreshMedia.run(JSON.stringify(item.files), JSON.stringify(item.media), next.id, m.id, m.channel_id);
+      }
+      next.count += added;
       if (!scope.newest || BigInt(m.id) > BigInt(scope.newest)) scope.newest = m.id;
     }
     if (parentHits.size) scope.parentHits = [...parentHits];
