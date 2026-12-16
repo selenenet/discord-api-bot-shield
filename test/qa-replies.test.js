@@ -231,9 +231,9 @@ test('expired, deleted and explicitly refreshed candidates always require a new 
 test('running progress distinguishes reuse, original lookups and the current layer estimate',()=>{
   const replies={level:2,resolved:150,total:200,cached:60,embedded:30,lookups:{bot:40,bules:20},rate:2};
   const text=replyProgress({state:'running',replies});
-  assert.match(text,/复用 90 条 · 单查 60 条/);
-  assert.match(text,/本层约剩 25 秒/);
-  assert.doesNotMatch(replyProgress({state:'done',replies}),/约剩/);
+  assert.match(text,/第 2 层：累计 150\/200/);
+  assert.match(text,/复用 90，单查 60，约 2.0 条\/秒，还剩约 25 秒/);
+  assert.doesNotMatch(replyProgress({state:'done',replies}),/还剩约|复用|获取失败/);
 });
 
 test('legacy reference IDs must pass a fresh root check before any expansion',async t=>{

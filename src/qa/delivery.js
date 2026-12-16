@@ -139,34 +139,38 @@ const labels = { queued:'等待采集', running:'采集中', done:'采集完成'
 function replyProgress(job) {
   const r = job.replies;
   if (!r) return '';
-  if (!r.level) return job.state === 'running' ? '\n正在核对旧版引用关系' : '';
-  let text = '\n引用原文 · ' + (job.state === 'running' ? '第 ' + r.level + ' 层 · ' : '') +
-    r.resolved + '/' + r.total + ' 条已处理' + (r.missing ? ' · ' + r.missing + ' 条不可用' : '');
-  if (job.state === 'running' && r.lookups) {
-    text += '\n复用 ' + (r.cached+r.embedded) + ' 条 · 单查 ' +
-      Object.values(r.lookups).reduce((a,b)=>a+b,0) + ' 条';
+  const running = job.state === 'running';
+  if (!r.level) return running ? '\n正在核对旧版引用关系' : '';
+  const heading = running ? '第 ' + r.level + ' 层：' + (r.level > 1 ? '累计 ' : '') : '引用原文：';
+  let text = '\n' + heading + r.resolved + '/' + r.total + (r.missing ? '（' + r.missing + ' 条获取失败）' : '');
+  if (running && r.lookups) {
+    text += '\n复用 ' + (r.cached+r.embedded) + '，单查 ' + Object.values(r.lookups).reduce((a,b)=>a+b,0);
     if (r.rate > 0 && r.total > r.resolved) {
       const seconds = Math.ceil((r.total-r.resolved)/r.rate);
-      text += ' · 本层均速 ' + r.rate.toFixed(1) + ' 条/秒 · 本层约剩 ' +
+      text += '，约 ' + r.rate.toFixed(1) + ' 条/秒，还剩约 ' +
         (seconds >= 60 ? Math.ceil(seconds/60) + ' 分钟' : seconds + ' 秒');
     }
   }
   return text;
 }
 function summary(guild, job) {
-  const link = job.messageId ? ' · [原申请](https://discord.com/channels/' + guild.id + '/' + job.source + '/' + job.messageId + ')' : '';
-  return '**答疑记录 · ' + job.applicationId + '**' + link + '\n申请人 <@' + job.userId + '> · ' +
-    (job.roleId ? '<@&' + job.roleId + '> · ' : '') + job.decision + '\n' + labels[job.state] + ' · ' + job.count + ' 条' +
-    (job.state === 'done' ? ' · 供人工审核' : ' · 暂非完整结果') +
-    replyProgress(job) +
-    (job.notice ? '\n' + job.notice : '');
-}
-
-function progressSummary(guild, job) {
-  const text = summary(guild, job);
-  return job.state === 'running'
-    ? text + '\n进度截至 <t:' + Math.floor(Date.now()/1000) + ':T> · 完成后将另发报告'
-    : text;
+  const link = job.messageId ? '（[原申请](https://discord.com/channels/' + guild.id + '/' + job.source + '/' + job.messageId + ')）' : '';
+  const applicant = '<@' + job.userId + '>' + (job.roleId ? ' 申请 <@&' + job.roleId + '>' : '');
+  const header = '答疑记录 ' + job.applicationId + link + ' ' + applicant + '（' + job.decision + '）';
+  let status;
+  if (job.state === 'running') {
+    if (job.replies) status = '聊天记录已拉完（' + job.count + ' 条），正在补全引用原文';
+    else if (job.count || job.index) status = '正在拉取聊天记录，已获取 ' + job.count + ' 条';
+    else status = '正在启动采集…';
+  } else if (job.state === 'done') {
+    status = '采集完成，共 ' + job.count + ' 条记录';
+    if (!job.messageId || job.decision === '待审核') status += '，可以开始审核了';
+  } else {
+    status = labels[job.state] + '，已获取 ' + job.count + ' 条';
+  }
+  const updated = job.state === 'running'
+    ? '\n更新于 <t:' + Math.floor(Date.now()/1000) + ':T>，跑完会另发一条结果' : '';
+  return header + '\n\n' + status + replyProgress(job) + (job.notice ? '\n' + job.notice : '') + updated;
 }
 
 function createDelivery(guild, store) {
@@ -254,7 +258,7 @@ function createDelivery(guild, store) {
   async function update(job) {
     const report = job.state === 'done' && job.reportId;
     if (!report && !job.posts[0]) return;
-    await write(job, await destination(job), report ? 'report' : 0, progressSummary(guild, job));
+    await write(job, await destination(job), report ? 'report' : 0, summary(guild, job));
   }
   async function upload(job, signal, actor, limit, messages) {
     const target = await destination(job, actor, true);
@@ -266,7 +270,7 @@ function createDelivery(guild, store) {
       const i = step % reports.length;
       signal.throwIfAborted();
       const files = [{ name:'qa-' + job.applicationId + '-' + (i + 1) + '.html', attachment:reports[i] }];
-      const content = i ? '答疑记录 · ' + job.applicationId : summary(guild, { ...job, state: 'done' });
+      const content = i ? '答疑记录 ' + job.applicationId : summary(guild, { ...job, state: 'done' });
       const part = reports.length > 1 ? ' · 第 ' + (i + 1) + '/' + reports.length + ' 份' : '';
       await write(job, target, i || 'report', content + part, files, actor ? signal : undefined);
       if (job.retired?.includes(i)) {
@@ -309,7 +313,7 @@ function createDelivery(guild, store) {
   async function begin(job, actor, signal) {
     const target = await destination(job, actor, true);
     signal.throwIfAborted();
-    await write(job, target, 0, progressSummary(guild, job), undefined, actor ? signal : undefined);
+    await write(job, target, 0, summary(guild, job), undefined, actor ? signal : undefined);
   }
   return { begin, publish, update, canReadReplies };
 }

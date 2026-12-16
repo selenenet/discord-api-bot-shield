@@ -214,6 +214,28 @@ test('owner can edit the application allowlist, restore both defaults and keep r
   assert.equal(store.config.auto,false);
 });
 
+test('review messages show the four collection stages with a linked application and a separate result',()=>{
+  const job={...app,source:defaults.source,state:'running',count:0};
+  const header='答疑记录 '+app.applicationId+'（[原申请](https://discord.com/channels/'+gid+'/'+defaults.source+'/'+messageId+')） '+
+    '<@'+userId+'> 申请 <@&'+role+'>（待审核）\n\n';
+  const progress=()=>summary(guild,job).replace(/<t:\d+:T>/,'01:04:00');
+  const time='\n更新于 01:04:00，跑完会另发一条结果';
+  assert.equal(progress(),header+'正在启动采集…'+time);
+  job.count=1850;
+  assert.equal(progress(),header+'正在拉取聊天记录，已获取 1850 条'+time);
+  job.count=3000;
+  job.replies={level:1,resolved:1299,total:2186,missing:5,cached:200,embedded:100,lookups:{bot:499,bules:500},rate:3.2};
+  assert.equal(progress(),header+'聊天记录已拉完（3000 条），正在补全引用原文\n'+
+    '第 1 层：1299/2186（5 条获取失败）\n复用 300，单查 999，约 3.2 条/秒，还剩约 5 分钟'+time);
+  job.state='done';
+  Object.assign(job.replies,{level:3,resolved:3700,total:3700,missing:16});
+  assert.equal(progress(),header+'采集完成，共 3000 条记录，可以开始审核了\n引用原文：3700/3700（16 条获取失败）');
+  job.decision='已通过';
+  assert.doesNotMatch(progress(),/可以开始审核了|跑完会另发/);
+  const manual=summary(guild,{state:'done',applicationId:'manual-123',userId,count:3,decision:'手动采集'});
+  assert.doesNotMatch(manual,/原申请|申请 <@&|undefined|引用原文/);
+});
+
 test('pending message -> one thread, short pages, plaintext cache, report and incremental refresh', async t => {
   const store = memory(t);
   const edits = [], sent = [], starts = [], calls = [];
@@ -250,11 +272,11 @@ test('pending message -> one thread, short pages, plaintext cache, report and in
   assert.equal(starts.length,1);
   assert.equal(sent.length,2);
   assert.equal(edits.length,0);
-  assert.match(sent[0].content,/完成后将另发报告/);
+  assert.match(sent[0].content,/正在启动采集…\n更新于 <t:\d+:T>，跑完会另发一条结果/);
   assert.equal(sent[0].files,undefined);
   assert.equal(job.posts[0],'1');
   assert.equal(job.reportId,'2');
-  assert.match(sent[1].content,/采集完成 · 2 条/);
+  assert.match(sent[1].content,/采集完成，共 2 条记录，可以开始审核了/);
   assert.deepEqual(sent[1].allowedMentions.parse,[]);
   const html = sent[1].files[0].attachment.toString();
   assert.match(html,/abcd1234ef56/);
@@ -267,7 +289,7 @@ test('pending message -> one thread, short pages, plaintext cache, report and in
   assert.equal(starts.length,1);
   assert.equal(sent.length,3);
   assert.equal(job.reportId,'3');
-  assert.match(sent[2].content,/采集完成 · 3 条/);
+  assert.match(sent[2].content,/采集完成，共 3 条记录，可以开始审核了/);
   assert.match(sent[2].files[0].attachment.toString(),/test 120000000000000003/);
   assert.equal(new Set(sent.map(m=>m.nonce)).size,3);
   assert.ok(sent.every(m=>m.enforceNonce));
