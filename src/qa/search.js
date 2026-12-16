@@ -3,6 +3,7 @@
 const { addAbortListener } = require('node:events');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { performance } = require('node:perf_hooks');
+const { createReplyLimiter } = require('./reply-limiter');
 
 const LIMIT = 25;
 const MAX_ID = (1n << 64n) - 1n;
@@ -127,6 +128,47 @@ function headerDelay(headers) {
     ? seconds(headers.get('x-ratelimit-reset-after')) ?? 1_000
     : 0;
   return Math.max(seconds(retry) ?? 0, Number.isFinite(date) ? date - Date.now() : 0, reset);
+}
+
+function readQuota(response) {
+  const h = response.headers;
+  const number = key => /^\d+$/.test(h.get(key) ?? '') ? Number(h.get(key)) : undefined;
+  const remaining = number('x-ratelimit-remaining');
+  const resetAt = seconds(h.get('x-ratelimit-reset'));
+  const resetMs = seconds(h.get('x-ratelimit-reset-after')) ||
+    (resetAt > Date.now() ? resetAt-Date.now() : 0);
+  const limited = response.status === 429;
+  const delay = Math.max(headerDelay(h), remaining === 0 ? resetMs : 0);
+  return {
+    limit:number('x-ratelimit-limit'), remaining, resetMs, limited,
+    global:h.get('x-ratelimit-global') === 'true' || h.get('x-ratelimit-scope') === 'global',
+    delay,
+  };
+}
+
+// Install via the public discord.js makeRequest option. Only the exact GET
+// route used by reply lookups needs a shared reservation. The SDK itself
+// handles its global reservation, errors, retries and response consumption.
+function createReplyTransport(send) {
+  let pool;
+  return {
+    bind(limiter) { pool = limiter; },
+    async makeRequest(url,options) {
+      const match = pool && options.method?.toUpperCase() === 'GET' &&
+        /^https:\/\/discord\.com\/api\/v10\/channels\/(\d+)\/messages\/\d+(?:\?|$)/.exec(String(url));
+      if (!match) return send(url,options);
+      const slot = await pool.acquire(match[1],options.signal,true);
+      let quota = {};
+      try {
+        options.signal.throwIfAborted();
+        const response = await send(url,options);
+        quota = readQuota(response);
+        return response;
+      } finally {
+        slot.release(quota);
+      }
+    },
+  };
 }
 
 function responseCode(status, body) {
@@ -259,6 +301,7 @@ async function validatePage(body, scope, source, lookup) {
  */
 function createSearch({
   client,
+  replyTransport,
   env = process.env,
   fetchImpl = fetch,
   maxAttempts = 4,
@@ -273,6 +316,13 @@ function createSearch({
   }
   const rest = client?.rest;
   const hasBot = typeof rest?.get === 'function';
+  // Only the logged-in client's token is eligible, never a gateway key.
+  const configured = String(env.QA_BOT_REPLY_CONCURRENCY ?? '').trim() || '5';
+  const replyConcurrency = hasBot && client.token && /^[1-5]$/.test(configured) ? Number(configured) : 1;
+  const limiter = replyConcurrency > 1 && createReplyLimiter({
+    rest, concurrency:replyConcurrency, maxCooldownMs, cooldownError:()=>failure('COOLDOWN','bot'),
+  });
+  replyTransport?.bind(limiter);
   const sources = [
     { name: 'bot', config: hasBot ? '已配置' : '未配置', queue: Promise.resolve(), cooldownUntil: 0 },
     { ...remote('bules', env.QA_BULES_URL, env.QA_BULES_KEY), queue: Promise.resolve(), cooldownUntil: 0 },
@@ -345,21 +395,31 @@ function createSearch({
     }
   }
 
-  async function remoteRequest(source, route, query, signal, shared = false) {
-    const url = new URL(`/api/v10${route}`, source.origin);
+  async function remoteRequest(source, route, query, signal, shared = false, onQuota) {
+    // A native lookup uses only the logged-in client and Discord's fixed
+    // origin. The two configurable origins only ever see their own keys.
+    const native = source === sources[0];
+    const url = new URL(`/api/v10${route}`, native ? 'https://discord.com' : source.origin);
     if (query) url.search = query.toString();
     let response;
     try {
       response = await abortable(fetchImpl(url, {
         method: 'GET',
-        headers: { Authorization: `Bot ${source.key}`, Accept: 'application/json' },
+        headers: {
+          Authorization: `Bot ${native ? client.token : source.key}`, Accept: 'application/json',
+          ...(native ? {'User-Agent':'DiscordBot (https://github.com/xizikangx-ui/discord-api-bot, 1.0)'} : {}),
+        },
         redirect: 'manual',
         signal,
       }), signal);
     } catch {
       return { code: 'NETWORK' };
     }
-    coolDown(source, headerDelay(response.headers), shared);
+    if (native) {
+      onQuota(readQuota(response));
+    } else {
+      coolDown(source, headerDelay(response.headers), shared);
+    }
     if (response.headers.get('x-proxy-partial')?.toLowerCase() === 'true') {
       void response.body?.cancel?.().catch(() => {});
       return { code: 'PARTIAL', status: response.redirected ? undefined : response.status };
@@ -467,6 +527,36 @@ function createSearch({
     return abortable(pending, signal);
   }
 
+  // Queue and retry waits do not consume the per-attempt HTTP timeout.
+  async function nativeMessage(route, scope, signal) {
+    for (let attempt=0; attempt<maxAttempts; attempt++) {
+      const slot = await limiter.acquire(scope.channelId,signal);
+      let quota = {delay:0};
+      try {
+        signal.throwIfAborted();
+        const requestSignal = AbortSignal.any([signal,AbortSignal.timeout(requestTimeoutMs)]);
+        const result = await remoteRequest(sources[0],route,undefined,requestSignal,false,headers=>{
+          quota = headers;
+          slot.observe(quota);
+          if (quota.global && quota.limited) coolDown(sources[0],quota.delay);
+        });
+        signal.throwIfAborted();
+        if (result.status === 404) return null;
+        if (!result.code) return validateMessage(result.body,scope,'bot');
+        if (!['RATE','NETWORK','SERVER','INDEX'].includes(result.code)) throw failure(result.code,'bot');
+        quota.delay = Math.max(quota.delay,seconds(result.body?.retry_after) ?? 0,retryBaseMs * 2 ** attempt);
+        if (quota.limited && !quota.delay) quota.delay = 1000;
+        if (quota.limited && (quota.global || result.body?.global === true)) {
+          quota.global = true;
+          coolDown(sources[0],quota.delay);
+        }
+        if (attempt+1 === maxAttempts) throw failure(result.code,'bot');
+      } finally {
+        slot.release(quota);
+      }
+    }
+  }
+
   // The caller authorizes the channel or thread before looking up its message.
   async function message(input) {
     if (!object(input)) throw failure('INPUT');
@@ -480,6 +570,9 @@ function createSearch({
     if (!target) throw failure('CONFIG', source);
     const route = `/channels/${channelId}/messages/${messageId}`;
     try {
+      if (source === 'bot' && limiter) {
+        return await nativeMessage(route,{guildId,channelId,messageId},signal);
+      }
       return await enqueue(target, signal, () => withRetries(target, signal, async requestSignal => {
         const result = source === 'bot'
           ? await botRequest(route, undefined, requestSignal)
@@ -563,7 +656,8 @@ function createSearch({
       .join('\n');
   }
 
-  return { page, message, boundary, probe, status, sources: () => enabled.map(source => source.name) };
+  return { page, message, boundary, probe, status, replyConcurrency,
+    sources: () => enabled.map(source => source.name) };
 }
 
-module.exports = { createSearch, abortable, embeddedReply, replyIdFor };
+module.exports = { createSearch, createReplyTransport, abortable, embeddedReply, replyIdFor };

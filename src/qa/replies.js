@@ -30,14 +30,31 @@ function captureReplies(search, guildId, enabled = true) {
   return { page, hints };
 }
 
-// Each layer is deduplicated before dispatch. Keep each source serial and
-// drain all workers before returning control to the job's cancellation path.
+// Mix channels so a busy thread does not occupy every worker while another
+// channel has credits. Keep the order within each channel intact.
+function interleaveChannels(work, channelOf) {
+  const counts = new Map(), rounds = [];
+  for (const item of work) {
+    const channel = channelOf(item);
+    const n = counts.get(channel) || 0;
+    counts.set(channel,n+1);
+    (rounds[n] ??= []).push(item);
+  }
+  return rounds.flat();
+}
+
+// Each layer is deduplicated before dispatch. Drain all workers before
+// returning control to the job's cancellation path.
 async function collectReplies({ job, messages, store, search, guildId, signal, canRead, onProgress, hints=new Map() }) {
   const roots = messages.filter(m => validId(m.replyId));
   if (!roots.length) return;
   const parents = new Set(job.scopes.map(s=>s.channelId));
   const permissions = new Map();
   const sources = search.sources();
+  const workers = [...sources];
+  if (sources.includes('bot')) {
+    for (let i=1; i<(search.replyConcurrency ?? 1); i++) workers.push('bot');
+  }
   const controller = new AbortController();
   const requestSignal = AbortSignal.any([signal,controller.signal]);
   const progress = job.replies = {
@@ -54,7 +71,9 @@ async function collectReplies({ job, messages, store, search, guildId, signal, c
     requestSignal.throwIfAborted();
     return ok;
   }
-  async function distribute(work, processItem) {
+  async function distribute(items, channelOf, processItem) {
+    if (!items.length) return;
+    const work = workers.length > sources.length ? interleaveChannels(items,channelOf) : items;
     let firstError;
     // Claim only unstarted items. Once claimed, all waits and retries
     // belong to that same source. No duplicate work on slow responses.
@@ -71,7 +90,7 @@ async function collectReplies({ job, messages, store, search, guildId, signal, c
         controller.abort();
       }
     };
-    await Promise.all(sources.map(run));
+    await Promise.all(workers.slice(0,work.length).map(run));
     signal.throwIfAborted();
     if (firstError) throw firstError;
   }
@@ -84,7 +103,7 @@ async function collectReplies({ job, messages, store, search, guildId, signal, c
 
   // Older cache entries have no reference type. Verify the root before
   // following it, so a forward cannot be expanded as a reply after upgrade.
-  await distribute(roots.filter(m=>!m.replyChecked),async (root,source)=>{
+  await distribute(roots.filter(m=>!m.replyChecked),m=>m.channelId,async (root,source)=>{
     if (!await allowed(root)) {
       root.replyId = null;
       return;
@@ -122,7 +141,7 @@ async function collectReplies({ job, messages, store, search, guildId, signal, c
     const started = performance.now();
     const previous = progress.resolved;
     try {
-      await distribute([...targets],async ([k,target],source)=>{
+      await distribute([...targets],([,target])=>target.channelId,async ([k,target],source)=>{
         if (!await allowed(target)) cache.set(k,null);
         else if (cache.has(k)) progress.cached++;
         else {
