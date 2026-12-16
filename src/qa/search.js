@@ -36,6 +36,29 @@ function object(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+function validateMessage(body, scope, source) {
+  if (!object(body) || !id(body.id) || !id(body.channel_id) || !id(body.author?.id) ||
+      (body.guild_id !== undefined && !id(body.guild_id)) || typeof body.content !== 'string') {
+    throw failure('PROTOCOL', source);
+  }
+  if (body.id !== scope.messageId || body.channel_id !== scope.channelId ||
+      (body.guild_id !== undefined && body.guild_id !== scope.guildId)) {
+    throw failure('SCOPE', source);
+  }
+  const message = { id: body.id, channel_id: body.channel_id, author: { id: body.author.id }, content: body.content };
+  const reference = body.message_reference;
+  if ((body.type === undefined || body.type === 19) &&
+      object(reference) && (reference.type === undefined || reference.type === 0) && id(reference.message_id) &&
+      (reference.channel_id === undefined || id(reference.channel_id)) &&
+      (reference.guild_id === undefined || id(reference.guild_id))) {
+    message.message_reference = { message_id: reference.message_id };
+    if (reference.channel_id !== undefined) message.message_reference.channel_id = reference.channel_id;
+    if (reference.guild_id !== undefined) message.message_reference.guild_id = reference.guild_id;
+    if (Number.isSafeInteger(reference.type) && reference.type >= 0) message.message_reference.type = reference.type;
+  }
+  return message;
+}
+
 function remote(name, value, key) {
   if (!key) return { name, config: '未配置' };
   try {
@@ -274,9 +297,10 @@ function createSearch({
     if (observes) rest.on('response', observe);
     try {
       const body = await abortable(rest.get(route, { query, signal: requestSignal }), requestSignal);
-      return { body, code: responseCode(status, body) };
+      return { body, code: responseCode(status, body), status };
     } catch (error) {
       return { code: responseCode(status) ?? requestCode(error, signal),
+        status: status ?? error?.status,
         delay: error?.name === 'RateLimitError' && Number.isFinite(error.retryAfter)
           ? error.retryAfter : 0 };
     } finally {
@@ -286,7 +310,7 @@ function createSearch({
 
   async function remoteRequest(source, route, query, signal, shared = false) {
     const url = new URL(`/api/v10${route}`, source.origin);
-    url.search = query.toString();
+    if (query) url.search = query.toString();
     let response;
     try {
       response = await abortable(fetchImpl(url, {
@@ -301,12 +325,12 @@ function createSearch({
     coolDown(source, headerDelay(response.headers), shared);
     if (response.headers.get('x-proxy-partial')?.toLowerCase() === 'true') {
       void response.body?.cancel?.().catch(() => {});
-      return { code: 'PARTIAL' };
+      return { code: 'PARTIAL', status: response.redirected ? undefined : response.status };
     }
     const code = response.redirected ? 'PROTOCOL' : responseCode(response.status);
     if (code && code !== 'RATE' && code !== 'INDEX') {
       void response.body?.cancel?.().catch(() => {});
-      return { code };
+      return { code, status: response.redirected ? undefined : response.status };
     }
     let body;
     try {
@@ -406,6 +430,36 @@ function createSearch({
     return abortable(pending, signal);
   }
 
+  // The caller authorizes the channel or thread before looking up its message.
+  async function message(input) {
+    if (!object(input)) throw failure('INPUT');
+    const { guildId, channelId, messageId, source, signal = new AbortController().signal } = input;
+    if (![guildId, channelId, messageId].every(value => id(value)) ||
+        typeof source !== 'string' || !Object.hasOwn(LABELS, source) || !(signal instanceof AbortSignal)) {
+      throw failure('INPUT');
+    }
+    if (signal.aborted) throw failure('ABORTED');
+    const target = enabled.find(candidate => candidate.name === source);
+    if (!target) throw failure('CONFIG', source);
+    const route = `/channels/${channelId}/messages/${messageId}`;
+    try {
+      return await enqueue(target, signal, () => withRetries(target, signal, async requestSignal => {
+        const result = source === 'bot'
+          ? await botRequest(route, undefined, requestSignal)
+          : await remoteRequest(target, route, undefined, requestSignal);
+        if (result.status === 404) return { body: null };
+        if (result.status === 401 || result.status === 403) return { code: 'AUTH' };
+        if (result.code) return result;
+        return { body: validateMessage(result.body, { guildId, channelId, messageId }, source) };
+      }));
+    } catch (error) {
+      const reason = signal.aborted ? 'ABORTED' : Object.keys(REASONS).find(
+        code => error?.code === `QA_SEARCH_${code}`,
+      ) ?? 'PROTOCOL';
+      throw failure(reason, source);
+    }
+  }
+
   // Probe a single public boundary snowflake on the primary Bot route without
   // mutating rotation state or returning private-thread message IDs.
   async function boundary(input) {
@@ -472,7 +526,7 @@ function createSearch({
       .join('\n');
   }
 
-  return { page, boundary, probe, status, sources: () => enabled.map(source => source.name) };
+  return { page, message, boundary, probe, status, sources: () => enabled.map(source => source.name) };
 }
 
-module.exports = { createSearch };
+module.exports = { createSearch, abortable };

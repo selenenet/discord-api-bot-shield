@@ -417,3 +417,159 @@ test('boundary probes quantile offsets and ascending floor without exposing priv
   assert.equal(seen[2].sort_order, 'asc');
   await assert.rejects(search.boundary({ ...scope, offset: 9976 }), { code: 'QA_SEARCH_INPUT' });
 });
+
+const lookup = { guildId: scope.guildId, channelId: scope.channelId, messageId: '800', source: 'bot' };
+
+test('gets one message from each explicit source without query parameters or search rotation', async () => {
+  const body = message('800', {
+    guild_id: scope.guildId, author: { id: scope.userId, username: 'example' }, content: '',
+    attachments: [{ filename: 'ignored.png' }], referenced_message: { content: 'ignored' },
+    message_snapshots: [{ message: { content: 'ignored' } }],
+    message_reference: {
+      type: 0, message_id: '799', channel_id: '301', guild_id: scope.guildId,
+      referenced_message: { content: 'ignored' },
+    },
+  });
+  const expected = {
+    id: '800', channel_id: scope.channelId, author: { id: scope.userId }, content: '',
+    message_reference: { type: 0, message_id: '799', channel_id: '301', guild_id: scope.guildId },
+  };
+  const route = '/channels/300/messages/800';
+  const calls = [];
+  const search = create({
+    env: proxies,
+    client: bot(async (path, { query, signal }) => {
+      if (path.endsWith('/search')) return result([message('850')]);
+      calls.push('bot');
+      assert.equal(path, route);
+      assert.equal(query, undefined);
+      assert.ok(signal instanceof AbortSignal);
+      return body;
+    }),
+    fetchImpl: async (url, { method }) => {
+      const source = url.protocol === 'http:' ? 'bules' : 'gateway';
+      calls.push(source);
+      assert.equal(url.pathname, `/api/v10${route}`);
+      assert.equal(url.search, '');
+      assert.equal(method, 'GET');
+      return json(body);
+    },
+  });
+  for (const source of search.sources()) {
+    assert.deepEqual(await search.message({ ...lookup, source }), expected);
+  }
+  assert.deepEqual(calls, ['bot', 'bules', 'gateway']);
+  assert.equal((await search.page(scope)).source, 'bot');
+});
+
+test('validates single-message inputs, response shape and scope', async () => {
+  let body;
+  let calls = 0;
+  const search = create({ client: bot(async () => { calls++; return body; }) });
+  for (const input of [
+    null, { ...lookup, guildId: '0' }, { ...lookup, channelId: '300/301' },
+    { ...lookup, messageId: 800 }, { ...lookup, messageId: '18446744073709551616' },
+    { ...lookup, source: undefined }, { ...lookup, source: 'constructor' }, { ...lookup, signal: {} },
+  ]) {
+    await assert.rejects(search.message(input), { code: 'QA_SEARCH_INPUT' });
+  }
+  await assert.rejects(search.message({ ...lookup, source: 'gateway' }), { code: 'QA_SEARCH_CONFIG' });
+  await assert.rejects(search.message({ ...lookup, signal: AbortSignal.abort() }), { code: 'QA_SEARCH_ABORTED' });
+  assert.equal(calls, 0);
+
+  const valid = message('800', { content: 'text' });
+  for (const [response, code] of [
+    [null, 'PROTOCOL'], [{ ...valid, id: 'invalid' }, 'PROTOCOL'],
+    [{ ...valid, author: { id: 200 } }, 'PROTOCOL'], [{ ...valid, content: {} }, 'PROTOCOL'],
+    [{ ...valid, guild_id: null }, 'PROTOCOL'], [{ ...valid, id: '801' }, 'SCOPE'],
+    [{ ...valid, channel_id: '301' }, 'SCOPE'], [{ ...valid, guild_id: '101' }, 'SCOPE'],
+  ]) {
+    body = response;
+    await assert.rejects(search.message(lookup), { code: `QA_SEARCH_${code}` });
+  }
+  body = { ...valid, message_reference: { message_id: '799', channel_id: 'invalid' } };
+  assert.deepEqual(await search.message(lookup), valid);
+  body.message_reference = { message_id: '799' };
+  assert.deepEqual(await search.message(lookup), { ...valid, message_reference: { message_id: '799' } });
+  body.type = 21;
+  assert.deepEqual(await search.message(lookup), valid);
+  body.type = 19;
+  body.message_reference.type = 1;
+  assert.deepEqual(await search.message(lookup), valid);
+});
+
+test('returns null on 404 and sanitizes other single-message failures on bot and proxy', async () => {
+  const privateText = 'upstream-private-error';
+  const statuses = [404, 403, 502];
+  const calls = [];
+  let status;
+  const search = create({ maxAttempts: 2, env: proxies,
+    client: bot(async () => {
+      calls.push('bot');
+      throw Object.assign(new Error(privateText), { status });
+    }),
+    fetchImpl: async url => {
+      assert.equal(url.origin, proxies.QA_GATEWAY_URL);
+      calls.push('gateway');
+      return json({ error: privateText }, status);
+    },
+  });
+  for (const source of ['bot', 'gateway']) {
+    const input = { ...lookup, source };
+    for (status of statuses) {
+      if (status === 404) {
+        assert.equal(await search.message(input), null);
+      } else {
+        await assert.rejects(search.message(input), error => {
+          assert.equal(error.code, status === 403 ? 'QA_SEARCH_AUTH' : 'QA_SEARCH_SERVER');
+          assert.doesNotMatch(error.stack, /upstream-private-error|offline-gateway-key/);
+          assert.equal(error.cause, undefined);
+          return true;
+        });
+      }
+    }
+  }
+  assert.deepEqual(calls, ['bot', 'bot', 'bot', 'bot', 'gateway', 'gateway', 'gateway', 'gateway']);
+});
+
+test('single-message requests cool down and retry only on the selected source', async () => {
+  const calls = [];
+  const valid = message('800', { content: 'reply' });
+  const search = create({ env: proxies, fetchImpl: async url => {
+    assert.equal(url.origin, proxies.QA_GATEWAY_URL);
+    calls.push(performance.now());
+    return calls.length === 1 ? json({ retry_after: 0.025 }, 429) : json(valid);
+  } });
+  assert.deepEqual(await search.message({ ...lookup, source: 'gateway' }), valid);
+  assert.equal(calls.length, 2);
+  assert.ok(calls[1] - calls[0] >= 24);
+});
+
+test('single-message requests share the page queue and support queued and in-flight cancellation', async () => {
+  const started = Promise.withResolvers();
+  const running = new AbortController();
+  const queued = new AbortController();
+  const calls = [];
+  const search = create({ client: bot(async (route, { signal }) => {
+    calls.push(route);
+    if (route.endsWith('/search')) return result([message('850')]);
+    started.resolve();
+    await sleep(1_000, undefined, { signal });
+  }) });
+  const first = search.message({ ...lookup, signal: running.signal });
+  await started.promise;
+  const second = search.message({ ...lookup, signal: queued.signal });
+  const page = search.page(scope);
+  const reason = new Error('private abort reason');
+  queued.abort(reason);
+  await assert.rejects(second, { code: 'QA_SEARCH_ABORTED' });
+  assert.deepEqual(calls, ['/channels/300/messages/800']);
+  running.abort(reason);
+  await assert.rejects(first, error => {
+    assert.equal(error.code, 'QA_SEARCH_ABORTED');
+    assert.doesNotMatch(error.stack, /private abort reason/);
+    return true;
+  });
+  await page;
+  assert.deepEqual(calls, ['/channels/300/messages/800', '/guilds/100/messages/search']);
+});

@@ -1,6 +1,7 @@
 'use strict';
 const { DatabaseSync } = require('node:sqlite');
 const { safeMedia } = require('./attachments');
+const { replyIdFor } = require('./replies');
 const { mkdirSync, chmodSync } = require('node:fs');
 const path = require('node:path');
 
@@ -41,19 +42,20 @@ function openStore({ directory, guildId, defaults, decryptLegacy }) {
   const db = new DatabaseSync(file);
   try {
     if (file !== ':memory:' && process.platform !== 'win32') chmodSync(file, 0o600);
-    return initialize(db, defaults, decryptLegacy);
+    return initialize(db, defaults, decryptLegacy, guildId);
   } catch (error) {
     db.close();
     throw error;
   }
 }
 
-function initialize(db, defaults, decryptLegacy) {
+function initialize(db, defaults, decryptLegacy, guildId) {
   db.exec([
     'PRAGMA journal_mode=WAL', 'PRAGMA busy_timeout=5000', 'PRAGMA secure_delete=ON',
     'CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, data TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, updated INTEGER, data TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS records (job TEXT REFERENCES jobs(id) ON DELETE CASCADE, mid TEXT, data TEXT NOT NULL, PRIMARY KEY(job,mid))',
+    'CREATE TABLE IF NOT EXISTS replies (job TEXT REFERENCES jobs(id) ON DELETE CASCADE, channel TEXT, mid TEXT, data TEXT NOT NULL, PRIMARY KEY(job,channel,mid))',
     'CREATE TABLE IF NOT EXISTS sessions (uid TEXT PRIMARY KEY, token TEXT NOT NULL, updated INTEGER NOT NULL)',
   ].join(';'));
   migrateLegacy(db, decryptLegacy);
@@ -61,6 +63,11 @@ function initialize(db, defaults, decryptLegacy) {
   const config = { ...structuredClone(defaults), ...(row ? JSON.parse(row.data) : {}), parliament:defaults.parliament };
   const put = db.prepare('INSERT INTO jobs VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET updated=excluded.updated,data=excluded.data');
   const insert = db.prepare('INSERT OR IGNORE INTO records VALUES (?,?,?)');
+  const putReply = db.prepare('INSERT OR REPLACE INTO replies VALUES (?,?,?,?)');
+  const getReplies = db.prepare('SELECT data FROM replies WHERE job=?');
+  const deleteReplies = db.prepare('DELETE FROM replies WHERE job=?');
+  const setReference = db.prepare(`UPDATE records SET data=json_set(data,'$.replyId',?,'$.replyChecked',json('true'))
+    WHERE job=? AND mid=? AND json_extract(data,'$.channelId')=?`);
   const refreshMedia = db.prepare(`UPDATE records SET data=json_set(data,'$.files',json(?),'$.media',json(?))
     WHERE job=? AND mid=? AND json_extract(data,'$.channelId')=?`);
   const getSession = db.prepare('SELECT token FROM sessions WHERE uid=?');
@@ -79,14 +86,14 @@ function initialize(db, defaults, decryptLegacy) {
     const parentHits = new Set(scope.parentHits);
     for (const m of page) {
       if (!supplement && m.channel_id !== parentId) parentHits.add(m.channel_id);
-      const ref = m.message_reference;
       const attachments = Array.isArray(m.attachments) ? m.attachments : [];
       const media = attachments.map(f => safeMedia(f, m.channel_id));
       const item = { id: m.id, channelId: m.channel_id, parentId,
         content: m.content || '', files: attachments.map(f => f?.filename),
         ...(media.some(Boolean) ? {media} : {}),
-        replyId: ref && (!ref.channel_id || ref.channel_id === m.channel_id) ? ref.message_id : null };
+        replyId: replyIdFor(m, guildId), replyChecked:true };
       const added = insert.run(next.id, m.id, JSON.stringify(item)).changes;
+      if (!added && m.message_reference) setReference.run(item.replyId,next.id,m.id,m.channel_id);
       if (!added && item.media) {
         refreshMedia.run(JSON.stringify(item.files), JSON.stringify(item.media), next.id, m.id, m.channel_id);
       }
@@ -188,6 +195,10 @@ function initialize(db, defaults, decryptLegacy) {
   }
   return {
     jobs, config, configure, save, savePage, saveShardPage, completeScope, records, prune,
+    replies: job => getReplies.all(job.id).map(row=>JSON.parse(row.data)),
+    clearReplies: job => deleteReplies.run(job.id),
+    checkReference: (job,m) => setReference.run(m.replyId,job.id,m.id,m.channelId),
+    saveReply: (job,reply) => putReply.run(job.id,reply.channelId,reply.id,JSON.stringify(reply)),
     session: uid => getSession.get(uid)?.token,
     setSession: (uid, token) => putSession.run(uid, token, Date.now()),
     close: () => db.close(),

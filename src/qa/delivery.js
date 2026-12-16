@@ -137,15 +137,41 @@ function splitReports(data, limit = REPORT_LIMIT) {
 }
 
 const labels = { queued:'等待采集', running:'采集中', done:'采集完成', failed:'采集未完成', cancelled:'已停止' };
+function replyProgress(job) {
+  const r = job.replies;
+  if (!r) return '';
+  if (!r.level) return job.state === 'running' ? '\n正在核对旧版引用关系' : '';
+  return '\n引用原文 · ' + (job.state === 'running' ? '第 ' + r.level + ' 层 · ' : '') +
+    r.resolved + '/' + r.total + ' 条已处理' + (r.missing ? ' · ' + r.missing + ' 条不可用' : '');
+}
 function summary(guild, job) {
   const link = job.messageId ? ' · [原申请](https://discord.com/channels/' + guild.id + '/' + job.source + '/' + job.messageId + ')' : '';
   return '**答疑记录 · ' + job.applicationId + '**' + link + '\n申请人 <@' + job.userId + '> · ' +
     job.decision + '\n' + labels[job.state] + ' · ' + job.count + ' 条' +
     (job.state === 'done' ? ' · 供人工审核' : ' · 暂非完整结果') +
+    replyProgress(job) +
     (job.notice ? '\n' + job.notice : '');
 }
 
 function createDelivery(guild, store) {
+  async function canReadReplies(channelId, parentId, actor) {
+    try {
+      if (channelId === parentId) {
+        const parent = await loadAnswerChannel(guild,parentId,actor);
+        return parent.id === channelId && parent.type !== ChannelType.GuildForum;
+      }
+      const thread = await fetchChannel(guild,channelId);
+      if (thread.id !== channelId || thread.parentId !== parentId ||
+          ![ChannelType.PublicThread,ChannelType.AnnouncementThread].includes(thread.type)) return false;
+      await loadAnswerChannel(guild,parentId,actor);
+      requireAccess(thread,guild.members.me,read);
+      if (actor) requireAccess(thread,actor,read);
+      return true;
+    } catch (error) {
+      if (error instanceof Notice) return false;
+      throw error;
+    }
+  }
   async function destination(job, actor, collecting = false) {
     const target = await resolveChannels(guild, job, actor);
     if (!job.messageId) return target;
@@ -197,11 +223,11 @@ function createDelivery(guild, store) {
     if (!job.posts[0]) return;
     await write(job, await destination(job), 0, summary(guild, job));
   }
-  async function upload(job, signal, actor, limit) {
+  async function upload(job, signal, actor, limit, messages) {
     const target = await destination(job, actor, true);
     signal.throwIfAborted();
     const reports = splitReports({ guildId: guild.id, userId: job.userId,
-      applicationId: job.applicationId, messages: store.records(job) }, limit);
+      applicationId: job.applicationId, messages }, limit);
     // One bounded file per upload. Only mark the first post complete after
     // all continuations succeeded, and reuse their IDs on retry.
     for (let step = 1; step <= reports.length; step++) {
@@ -234,14 +260,14 @@ function createDelivery(guild, store) {
       store.save(job);
     }
   }
-  async function publish(job, signal, actor) {
+  async function publish(job, signal, actor, messages = store.records(job)) {
     const limits = guild.premiumTier === GuildPremiumTier.Tier3
       ? [...(job.posts[0] ? [BOOSTED_EDIT_LIMIT] : []), CREATE_LIMIT, FALLBACK_LIMIT]
       : [REPORT_LIMIT, FALLBACK_LIMIT];
     for (const [index,limit] of limits.entries()) {
       if (job.reportLimit && limit > job.reportLimit) continue;
       try {
-        return await upload(job, signal, actor, limit);
+        return await upload(job, signal, actor, limit, messages);
       } catch (error) {
         if (!limits[index+1] || (error.status !== 413 && error.code !== 40005)) throw error;
         signal.throwIfAborted();
@@ -255,7 +281,7 @@ function createDelivery(guild, store) {
     signal.throwIfAborted();
     await write(job, target, 0, summary(guild, job), undefined, actor ? signal : undefined);
   }
-  return { begin, publish, update };
+  return { begin, publish, update, canReadReplies };
 }
 
-module.exports = { Notice, createDelivery, destinations, labels, loadAnswerChannel, loadDestination, resolveChannels, splitReports, summary };
+module.exports = { Notice, createDelivery, destinations, labels, loadAnswerChannel, loadDestination, resolveChannels, splitReports, summary, replyProgress };

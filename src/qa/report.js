@@ -72,6 +72,28 @@ function normalizeFileName(value) {
   return cleaned.length > 0 ? cleaned : null;
 }
 
+function normalizeContext(rawContext) {
+  if (!Array.isArray(rawContext)) return [];
+  const items = [];
+  for (let i = 0; i < rawContext.length && items.length < 3; i += 1) {
+    const entry = rawContext[i];
+    if (!entry || typeof entry !== 'object') continue;
+    const id = parseSnowflake(entry.id);
+    const unavailable = entry.unavailable === true;
+    const content = !unavailable && typeof entry.content === 'string'
+      ? entry.content.replace(/\0/g, '') : '';
+    if (!id && !unavailable && !content) continue;
+    items.push({
+      id,
+      content,
+      applicant: entry.applicant === true,
+      unavailable,
+      time: formatTimestampCn(id ? snowflakeToTimestampMs(id) : null),
+    });
+  }
+  return items.reverse();
+}
+
 function normalizeMessage(raw, index) {
   if (!raw || typeof raw !== 'object') {
     return null;
@@ -109,6 +131,7 @@ function normalizeMessage(raw, index) {
     content,
     files,
     attachments,
+    context: normalizeContext(raw.context),
     timestampMs,
     time,
   };
@@ -131,6 +154,36 @@ function buildDiscordMessageUrl(guildId, channelId, messageId) {
     return null;
   }
   return `https://discord.com/channels/${guildId}/${channelId}/${messageId}`;
+}
+
+function renderContext(msg, ctx) {
+  if (msg.context.length === 0) return '';
+  const items = msg.context.map((item) => {
+    const metaParts = [];
+    if (!item.unavailable) {
+      metaParts.push(item.applicant
+        ? '<span class="ctx-role is-applicant">申请人</span>'
+        : '<span class="ctx-role">其他成员</span>');
+    }
+    if (item.time.iso) metaParts.push(`<time class="ctx-time" datetime="${item.time.iso}">${item.time.full}</time>`);
+    if (item.id) metaParts.push(`<span class="ctx-id">#${item.id}</span>`);
+    const itemUrl = buildDiscordMessageUrl(ctx.guildId, msg.channelId, item.id);
+    if (itemUrl) {
+      metaParts.push(`<a class="ctx-link" href="${itemUrl}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" title="在 Discord 中打开原消息">原消息 ↗</a>`);
+    }
+    const metaHtml = metaParts.length > 0 ? `<div class="ctx-meta">${metaParts.join('')}</div>` : '';
+    const bodyHtml = item.unavailable
+      ? '<div class="ctx-body is-empty">（原文不可用）</div>'
+      : (item.content.trim().length > 0
+        ? `<div class="ctx-body">${escapeHtml(item.content)}</div>`
+        : '<div class="ctx-body is-empty">（无文字内容）</div>');
+    const itemCls = !item.unavailable && item.applicant ? 'ctx-item is-applicant' : 'ctx-item';
+    return `<li class="${itemCls}">${metaHtml}${bodyHtml}</li>`;
+  }).join('');
+  const summaryText = msg.context.length > 1
+    ? `引用上下文（${msg.context.length} 条 · 按时间从远到近）`
+    : '引用上下文（1 条）';
+  return `<details class="msg-context"><summary class="msg-context-summary">${summaryText}</summary><ol class="ctx-list">${items}</ol></details>`;
 }
 
 function renderMessageCard(msg, seq, ctx) {
@@ -184,12 +237,14 @@ function renderMessageCard(msg, seq, ctx) {
   if (msg.replyId) {
     const innerJump = replyInReport
       ? `<a class="reply-jump" href="#m-${msg.replyId}" data-jump-id="${msg.replyId}">跳至本记录 #${msg.replyId}</a>`
-      : `<span class="reply-outside">引用消息 #${msg.replyId}（不在本导出记录中）</span>`;
+      : `<span class="reply-outside">引用消息 #${msg.replyId}${msg.context.length ? '' : '（不在本导出记录中）'}</span>`;
     const externalJump = replyUrl
       ? `<a class="reply-ext" href="${replyUrl}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">原引用 ↗</a>`
       : '';
     replyHtml = `<div class="msg-reply"><span class="reply-label">回复</span>${innerJump}${externalJump}</div>`;
   }
+
+  const contextHtml = renderContext(msg, ctx);
 
   const bodyHtml = msg.content.length > 0
     ? `<div class="msg-body">${escapeHtml(msg.content)}</div>`
@@ -247,6 +302,7 @@ function renderMessageCard(msg, seq, ctx) {
     `<div class="msg-head-actions">${idMeta}${jumpLink}</div>`,
     '</header>',
     replyHtml,
+    contextHtml,
     bodyHtml,
     filesHtml,
     '</article>',
@@ -387,6 +443,7 @@ body {
 .chip:focus-visible,
 .file-action-btn:focus-visible,
 .file-preview-zoom:focus-visible,
+.msg-context-summary:focus-visible,
 a:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
@@ -574,6 +631,20 @@ a:focus-visible {
   color: var(--text-muted);
   font-family: var(--mono);
 }
+.msg-context { margin-bottom: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-subtle); font-size: 0.8125rem; }
+.msg-context-summary { padding: 4px 10px; color: var(--text-muted); font-weight: 500; cursor: pointer; }
+.msg-context[open] .msg-context-summary { border-bottom: 1px solid var(--border); }
+.ctx-list { list-style: none; margin: 0; padding: 6px 10px; display: flex; flex-direction: column; gap: 6px; }
+.ctx-item { padding: 5px 8px; border-left: 2px solid var(--border-strong); background: var(--surface); border-radius: 0 4px 4px 0; }
+.ctx-item.is-applicant { border-left-color: var(--accent); }
+.ctx-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-bottom: 3px; font-size: 0.75rem; color: var(--text-muted); }
+.ctx-role { padding: 0 6px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-subtle); font-weight: 600; }
+.ctx-role.is-applicant { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+.ctx-time, .ctx-id { font-family: var(--mono); }
+.ctx-link { margin-left: auto; color: var(--accent); text-decoration: none; white-space: nowrap; }
+.ctx-link:hover { text-decoration: underline; }
+.ctx-body { white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; line-height: 1.5; }
+.ctx-body.is-empty { color: var(--text-muted); font-style: italic; }
 .msg-body {
   white-space: pre-wrap;
   word-break: break-word;

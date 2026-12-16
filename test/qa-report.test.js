@@ -377,6 +377,26 @@ test('renders Discord original links, in-report and out-of-report reply jumps, a
   assert.doesNotMatch(html, /error-log\.txt"[^>]*>/i);
 });
 
+test('reply context is collapsed, escaped, ordered, and excluded from applicant text searches',()=>{
+  const html=renderReport({guildId:'100',userId:'200',applicationId:'demo',messages:[{
+    id:'10',channelId:'300',replyId:'9',content:'申请人正文',context:[
+      {id:'9',content:'近一层<script>danger()</script>'},
+      {id:'8',content:'中间一层',applicant:true},
+      {id:'7',content:'最早的问题'},
+      {id:'6',content:'不要展示第四层'},
+    ],
+  }]});
+  assert.match(html,/<details class="msg-context"><summary/);
+  assert.match(html,/最早的问题[\s\S]*中间一层[\s\S]*近一层&lt;script&gt;/);
+  assert.doesNotMatch(html,/不要展示第四层|<script>danger|不在本导出记录中/);
+  assert.ok(html.includes('href="https://discord.com/channels/100/300/7"'));
+  const ui=createHarnessFromHtml(html);
+  assert.deepEqual(ui.visibleMessageIds(),['10']);
+  ui.byId['filter-search'].value='最早的问题';
+  ui.byId['filter-search'].dispatch('input');
+  assert.deepEqual(ui.visibleMessageIds(),[]);
+});
+
 test('attachment previews load only on demand, keep a Discord fallback and revalidate cached links', () => {
   const channelId='300000000000000001', guildId='100000000000000001';
   const id='1500000000000000100', fileId='1500000000000000101';

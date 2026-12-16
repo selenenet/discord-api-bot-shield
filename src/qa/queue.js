@@ -4,6 +4,7 @@ const { randomBytes } = require('node:crypto');
 const { Notice } = require('./delivery');
 const { access, ID } = require('./application');
 const { supplement } = require('./threads');
+const { collectReplies } = require('./replies');
 
 const busy = j => j.state === 'queued' || j.state === 'running';
 const SHARD_PAGE_SIZE = 25;
@@ -151,6 +152,7 @@ function createQueue({ store, search, delivery, guild, owner }) {
     current = { job, controller };
     const { signal } = controller;
     job.state = 'running';
+    delete job.replies;
     save(job);
     let updatePromise = Promise.resolve();
     try {
@@ -210,7 +212,16 @@ function createQueue({ store, search, delivery, guild, owner }) {
       }
       await updatePromise;
       signal.throwIfAborted();
-      await delivery.publish(job, signal, await getActor(job));
+      const messages = store.records(job);
+      const reader = await getActor(job);
+      await collectReplies({
+        job, messages, store, search, guildId:guild.id, signal,
+        canRead:(channelId,parentId)=>delivery.canReadReplies(channelId,parentId,reader),
+        onProgress:maybeUpdate,
+      });
+      await updatePromise;
+      signal.throwIfAborted();
+      await delivery.publish(job, signal, job.replies ? await getActor(job) : reader, messages);
       signal.throwIfAborted();
       job.state = 'done';
     } catch (error) {
@@ -270,7 +281,12 @@ function createQueue({ store, search, delivery, guild, owner }) {
     if (stopping || busy(job) || current?.job === job) throw new Notice('当前无法更新，请刷新。');
     if (job.messageId && job.decision !== '待审核') throw new Notice('原申请已结束。');
     if (!matchesScope(job)) throw new Notice('频道已修改，请使用手动采集。');
-    if (job.state === 'done') job.index = 0;
+    if (job.state === 'done') {
+      // An explicit refresh must not republish a deleted third-party answer.
+      // Failed/interrupted runs keep their checkpoints instead.
+      store.clearReplies(job);
+      job.index = 0;
+    }
     job.state = 'queued';
     job.actorId = actorId;
     job.notice = '';
