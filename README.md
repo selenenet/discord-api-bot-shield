@@ -1,5 +1,7 @@
 # Discord API Bot 部署指南
 
+使用 [管理选举](docs/management-election.md) 配置参选与投票身份组、查看两个票池的实时排名、核查候选人并按需发放身份组。入口为 `/管理选举`。
+
 可选的 [答疑盾构模块](docs/qa-shield.md) 只注册一个私密面板命令 `/盾构`。默认关闭，启用前请核对消息内容权限、申请来源、答疑范围和私密审核区。
 
 这是一个中文 Discord 管理 Bot。基础管理配置和记录保存在 Discord 私密频道；跑团使用 Railway 私网 PostgreSQL 作为权威存储，记录继续以 AES-256-GCM 加密。不接入外部 AI API。

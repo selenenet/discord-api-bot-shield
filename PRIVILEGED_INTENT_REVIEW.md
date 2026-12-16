@@ -11,7 +11,7 @@ This document describes the current code in this repository. Keep it accurate if
 | Message Content Intent | Only with QA_ENABLED=1 | Required for 盾构 | Reads application embeds and scoped Q&A message text for human review. |
 | Guild Presences / Presence Intent | No | No | No online status, activity, or presence feature exists. |
 
-The default deployment uses Guilds, GuildMembers, GuildModeration and GuildMessageReactions. The optional 盾构 module adds GuildMessages and MessageContent.
+The default deployment uses Guilds, GuildMembers, GuildModeration, GuildMessageReactions and GuildMessages. During elections the bot counts up to three public messages per eligible member without storing content. The optional 盾构 module adds MessageContent.
 
 ## Paste-ready application text: Server Members Intent
 

@@ -42,6 +42,7 @@ const shieldModule = require('./qa');
 const shieldOptions = shieldModule.setup(process.env);
 const { createScheduledPunishments, scheduledPunishmentCommands } = require('./scheduled-punishments');
 const { createPolls, pollCommand, pollPanelCommand } = require('./polls');
+const { createElections, command:electionCommand } = require('./election-panel');
 const DISCORD_RPG_ENABLED=process.env.DISCORD_RPG_ENABLED!=='0';
 const {createRpg,commands:rpgCommands}=DISCORD_RPG_ENABLED?require('./rpg'):{commands:()=>[]};
 const noticeExemptions = require('./management-notice-exemptions');
@@ -325,6 +326,7 @@ const commands = [
   purgeCommand,
   ...scheduledPunishmentCommands,
   ...(pollArchiveChannelId ? [pollCommand, pollPanelCommand] : []),
+  electionCommand,
   new SlashCommandBuilder()
     .setName('中层管理名单').setDescription('查看当前中层管理成员和任职时间')
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
@@ -3520,7 +3522,7 @@ async function applyPermissionViolationPolicy(guild, entry, changedProtectedPerm
 const client = new Client({
   ...discordCacheOptions(Options, () => client.user?.id),
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildMessageReactions, GatewayIntentBits.GuildModeration,
-    ...(shieldOptions?.intents || [])],
+    ...(shieldOptions?.intents || [GatewayIntentBits.GuildMessages])],
   partials: [Partials.Channel, Partials.Message, Partials.Reaction, Partials.User],
 });
 const shield = shieldOptions && isManagedGuild(shieldOptions.guildId) && shieldModule.createShield({
@@ -3585,6 +3587,9 @@ const scheduledPunishments = createScheduledPunishments({ client, settingsFor, s
     || Object.values(pendingPunishmentRecords).some(item => item.userId === userId
       && Number.isFinite(item.createdAt) && Date.now() - item.createdAt < PUNISHMENT_CONFIRM_TTL),
 });
+const elections = createElections({ client, encrypt:encryptJson, decrypt:decryptJson, key:encryptionKey, managed:isManagedGuild,
+  cases:()=>guildData.punishmentCases, ready:()=>storageReady });
+client.on('messageCreate', elections.message);
 const polls = createPolls({ client, settingsFor, guildIds: commandGuildIds, save: saveGuildData, logFailure,
   encrypt: encryptJson, decrypt: decryptJson,
   archiveChannelId: pollArchiveChannelId, archiveGuildId: pollArchiveGuildId,
@@ -3796,6 +3801,7 @@ client.once('clientReady', async () => {
     return;
   }
   schedulePersistedManagementDeleteConfirmations();
+  await elections.start().catch(() => console.error('选举存储初始化失败，请检查持久卷、读写权限及加密密钥。'));
   if (shield) {
     try { shield.start(); } catch { console.error('盾构未启动，请检查服务器和存储目录。升级旧缓存时还需原存储密钥。'); }
   }
@@ -4299,6 +4305,7 @@ client.on('interactionCreate', async (interaction) => {
   if (await managementNoticeExemptions.handle(interaction)) return;
   if (await purgePanel.handle(interaction)) return;
   if (await scheduledPunishments.handle(interaction)) return;
+  if (await elections.handle(interaction)) return;
   if (await polls.handle(interaction)) return;
   if (await handleManagementSpeechVerification(interaction)) return;
   if (await handleSpeechArchiveView(interaction)) return;
@@ -6134,7 +6141,7 @@ async function shutdown() {
   let deadline;
   try {
     await Promise.race([
-      Promise.all([rpg.drain(), scheduledPunishments.drain(), runGuildManagement.drain(), shield && shield.stop()]),
+      Promise.all([rpg.drain(), scheduledPunishments.drain(), runGuildManagement.drain(), elections.stop(), shield && shield.stop()]),
       new Promise((_, reject) => { deadline = setTimeout(() => reject(Error('关闭等待超时，将在重启后核对待办。')), 25000); }),
     ]);
     if (rpgDatabase) await rpgDatabase.close();

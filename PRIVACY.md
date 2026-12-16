@@ -263,3 +263,13 @@ Windows 客户端使用独立本机会话，仅访问本站网页；Android 项�
 管理员清理探索保留必要死亡、奖励和操作审计、删除标记及进度。未领取旧物资与相关待处理任务会取消；加密备份仍按既有期限保留，恢复工具拒绝复活已清理地图或战斗。
 
 在线GM快捷发放的本机草稿保存收件角色与尚未提交的数量；本人服务器具名方案仅保存项目与数量，不保存收件角色。发放结果和稳定操作编号继续写入加密审计。完整审计移到数据库分页读取，不因此删除历史或降低访问权限。发布备份门禁仅记录备份编号、密文摘要、大小和核验状态；性能日志不包含聊天、角色正文或凭证。Discord跑团停用保留原加密存档与历史备份，管理存储及备份照常运行。
+
+## 管理选举
+
+本服管理员发布报名后，选举模块按届记录参选成员 ID 和显示名、配置、时间、裁定及发放结果。每人一份最新选票，保存选中项、投票池、入服是否不足七天及时间。选择和本届资料使用 AES-256-GCM 加密。选票和活动计数通过每届独立的 HMAC 标识关联。服务器编号、届次、版本及计数用于索引。报名至截止仅统计具备投票身份的真人在 Bot 可见且对全员开放的普通文字频道发言次数，每人最多记 3 条，不存正文、图片或发言时间。该功能不检查历史聊天、私聊、在线状态或跨服行为。
+
+参选名单和当选名单在选举频道可见。管理员可私密查看汇总票分和候选人核查。已授权的运营者可通过签名只读接口查询指定候选人的集中投票、入服不足七天、公开发言不足三条的汇总及本服处罚类型、时间和撤销状态。两种核查方式均不返回投票人名单、逐人选票或处罚正文。小样本可能产生推断。统计只供复核，不自动处分或改票。创建下一届时清除上一届选举库中的选票、活动计数和本届资料。公开消息和原有处罚档案仍按原规则保留。
+
+## Management elections
+
+The election feature keeps one encrypted current ballot per voter, candidate IDs and display names, pool, timing, membership under seven days, settings, decisions and grant results. It uses per-election HMAC identifiers and capped public message counts (up to three per eligible human during sign-up and voting). It does not store message content or read private conversations. Candidate and winner lists are public in the election channel. Administrators see aggregate scoring. Administrators and authorized operators using signed requests can review aggregate indicators and local moderation history without voter lists, ballot details or reason text. Small samples can permit inference. Indicators never change outcomes. Starting the next election removes the previous election data from this database. Discord posts and existing moderation records retain their own retention rules.
