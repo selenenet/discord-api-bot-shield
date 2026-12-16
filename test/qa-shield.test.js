@@ -126,6 +126,41 @@ test('Parliament volunteer vote uses the full role name, keeps AI and queues onl
   assert.deepEqual(applicationRoles(defaults,g),{ids:[role],unresolved:['答疑区志愿者']});
 });
 
+test('configured application IDs survive renames and never match a replacement role by name',()=>{
+  const g=roleGuild();
+  const cfg=initialConfig({...env,QA_APPLICATION_ROLE_IDS:volunteer+', '+role+','+volunteer});
+  g.roles.cache.get(volunteer).name='renamed';
+  g.roles.cache.get(unrelated).name='答疑区志愿者';
+  g.roles.cache.set(role,{name:'类脑自研答疑ai'});
+  assert.deepEqual(applicationRoles({...cfg,role:unrelated},g).ids,[volunteer,role]);
+  assert.equal(parseApplication(card(),cfg,g).roleId,role);
+  assert.equal(parseApplication(volunteerCard(),cfg,g).roleId,volunteer);
+  g.roles.cache.delete(volunteer);
+  assert.deepEqual(applicationRoles(cfg,g),{ids:[role],unresolved:[volunteer]});
+  assert.equal(parseApplication(volunteerCard(),cfg,g),undefined);
+  for(const invalid of [gid,role+',',role+',wrong',Array.from({length:11},(_,i)=>String(BigInt(role)+BigInt(i))).join(',')]){
+    assert.throws(()=>initialConfig({...env,QA_APPLICATION_ROLE_IDS:invalid}),/申请身份组/);
+  }
+});
+
+test('restart reads current application role defaults while preserving panel overrides',t=>{
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'qa-role-defaults-'));
+  t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
+  const open=ids=>openStore({directory,guildId:gid,defaults:initialConfig({...env,QA_APPLICATION_ROLE_IDS:ids})});
+  const g=roleGuild();
+  const first=open(role);
+  first.configure({applicationRoleIds:[unrelated]});
+  first.close();
+  const second=open(role+','+volunteer);
+  try {
+    assert.deepEqual(applicationRoles(second.config,g).ids,[unrelated]);
+    second.configure({applicationRoleIds:[]});
+    assert.deepEqual(applicationRoles(second.config,g).ids,[role,volunteer]);
+  } finally {second.close();}
+  const third=open('');
+  try {assert.deepEqual(third.config.defaultRoleIds,[]);} finally {third.close();}
+});
+
 test('legacy role ID remains pinned, volunteers match only by exact unique name or explicit ID',()=>{
   const g=roleGuild();
   const switched={...defaults,role:volunteer};

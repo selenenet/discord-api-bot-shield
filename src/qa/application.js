@@ -9,21 +9,26 @@ function initialConfig(env) {
   const source = env.QA_SOURCE_CHANNEL_ID?.trim();
   const review = env.QA_REVIEW_CHANNEL_ID?.trim() || source;
   const parliament = env.QA_APPLICATION_BOT_ID?.trim();
+  const roles = env.QA_APPLICATION_ROLE_IDS?.trim();
+  const defaultRoleIds = roles ? [...new Set(roles.split(',').map(s => s.trim()))] : [];
+  if (defaultRoleIds.length > MAX_APPLICATION_ROLES ||
+      defaultRoleIds.some(id => !ID.test(id) || id === env.QA_GUILD_ID?.trim())) {
+    throw new Error('盾构申请身份组请填写 1 至 10 个有效的本服身份组 ID，不能为全员。');
+  }
   const channels = [...new Set((env.QA_CHANNEL_IDS || '').split(',').map(s => s.trim()))];
   if (![source, review, parliament, ...channels].every(id => ID.test(id)) || channels.length > 10) {
     throw new Error('请配置盾构申请 Bot、申请区、审核区和 1 至 10 个答疑父频道 ID。');
   }
-  return { source, review, parliament, channels, role:'', roleName:AI_ROLE,
+  return { source, review, parliament, channels, defaultRoleIds, role:'', roleName:AI_ROLE,
     trusted:[], reviewers:[], auto:env.QA_AUTO_COLLECT === undefined || env.QA_AUTO_COLLECT === '1' };
 }
 
 // A legacy single selection may already be the volunteer role. Keep the
 // pinned ID and resolve the other default until a new list is saved.
 function applicationRoles(config, guild) {
-  const explicit = config.applicationRoleIds?.length > 0;
-  const pinned = explicit ? config.applicationRoleIds : [];
+  const pinned = config.applicationRoleIds?.length ? config.applicationRoleIds : [...(config.defaultRoleIds || [])];
   const names = [];
-  if (!explicit) {
+  if (!pinned.length) {
     const ai = config.roleName || AI_ROLE;
     // Only fall back to the short name if the full name is absent.
     const roleNames = new Set([...guild.roles.cache.values()].map(role => role.name));

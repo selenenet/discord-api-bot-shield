@@ -60,7 +60,8 @@ function initialize(db, defaults, decryptLegacy, guildId) {
   ].join(';'));
   migrateLegacy(db, decryptLegacy);
   const row = db.prepare('SELECT data FROM settings WHERE id=1').get();
-  const config = { ...structuredClone(defaults), ...(row ? JSON.parse(row.data) : {}), parliament:defaults.parliament };
+  const config = { ...structuredClone(defaults), ...(row ? JSON.parse(row.data) : {}),
+    parliament:defaults.parliament, defaultRoleIds:defaults.defaultRoleIds };
   const put = db.prepare('INSERT INTO jobs VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET updated=excluded.updated,data=excluded.data');
   const insert = db.prepare('INSERT OR IGNORE INTO records VALUES (?,?,?)');
   const putReply = db.prepare('INSERT OR REPLACE INTO replies VALUES (?,?,?,?)');
