@@ -151,6 +151,12 @@ function createQueue({ store, search, delivery, guild, owner }) {
     const controller = new AbortController();
     current = { job, controller };
     const { signal } = controller;
+    // Count active collection time across attempts, excluding queue and pause time.
+    const started = performance.now();
+    const carried = job.elapsedMs ?? 0;
+    const elapsed = () => carried + Math.floor(performance.now() - started);
+    let reportTarget;
+    let collected = false;
     job.state = 'running';
     delete job.replies;
     save(job);
@@ -167,6 +173,8 @@ function createQueue({ store, search, delivery, guild, owner }) {
         if (updating || Date.now() - last <= 30000) return;
         updating = true;
         last = Date.now();
+        job.elapsedMs = elapsed();
+        save(job);
         updatePromise = delivery.update(job).catch(() => {}).finally(() => { updating = false; });
       };
       while (job.index < job.scopes.length) {
@@ -223,11 +231,14 @@ function createQueue({ store, search, delivery, guild, owner }) {
       });
       await updatePromise;
       signal.throwIfAborted();
-      await delivery.publish(job, signal, job.replies ? await getActor(job) : reader, messages);
+      job.elapsedMs = elapsed();
+      collected = true;
+      reportTarget = await delivery.publish(job, signal, job.replies ? await getActor(job) : reader, messages);
       signal.throwIfAborted();
       delete job.refreshReplies;
       job.state = 'done';
     } catch (error) {
+      if (!collected) job.elapsedMs = elapsed();
       await updatePromise;
       if (!signal.aborted) {
         job.state = 'failed';
@@ -241,6 +252,11 @@ function createQueue({ store, search, delivery, guild, owner }) {
     } finally {
       current = null;
       save(job);
+    }
+    // The report is already delivered and committed. A stale progress post
+    // must never turn that success into a failed job or trigger a repost.
+    if (job.state === 'done' && reportTarget) {
+      await delivery.finishProgress(job, reportTarget).catch(() => {});
     }
   }
   function wake() {
@@ -290,6 +306,7 @@ function createQueue({ store, search, delivery, guild, owner }) {
       store.clearReplies(job);
       job.refreshReplies = true;
       job.index = 0;
+      delete job.elapsedMs;
       // Start a new report generation only on an explicit incremental run.
       // Older jobs used the progress post itself as the completed report.
       job.previousReportId = job.reportId || job.posts[0];

@@ -230,6 +230,10 @@ test('review messages show the four collection stages with a linked application 
   job.state='done';
   Object.assign(job.replies,{level:3,resolved:3700,total:3700,missing:16});
   assert.equal(progress(),header+'采集完成，共 3000 条记录，可以开始审核了\n引用原文：3700/3700（16 条获取失败）');
+  job.elapsedMs=1112000;
+  assert.match(progress(),/引用原文：3700\/3700（16 条获取失败）\n用时 18 分 32 秒$/);
+  job.elapsedMs=3600000;
+  assert.match(progress(),/用时 1 小时$/);
   job.decision='已通过';
   assert.doesNotMatch(progress(),/可以开始审核了|跑完会另发/);
   const manual=summary(guild,{state:'done',applicationId:'manual-123',userId,count:3,decision:'手动采集'});
@@ -238,6 +242,8 @@ test('review messages show the four collection stages with a linked application 
 
 test('pending message -> one thread, short pages, plaintext cache, report and incremental refresh', async t => {
   const store = memory(t);
+  let clock=0;
+  t.mock.method(performance,'now',()=>clock);
   const edits = [], sent = [], starts = [], calls = [];
   const everyone = {};
   const permissionsFor = member => ({ has:()=>member !== everyone && member?.user?.id !== userId });
@@ -254,6 +260,8 @@ test('pending message -> one thread, short pages, plaintext cache, report and in
   const pages = [[hit('120000000000000002')],[hit('120000000000000001')],[],[],
     [hit('120000000000000003')],[],[]];
   const search = createSearch({env:{},client:{rest:{get:async (path,{query})=>{
+    if (!calls.length) clock+=1112000;
+    if (calls.length===4) clock+=7000;
     calls.push(Object.fromEntries(query));
     const items = pages.shift();
     return {messages:items.map(m=>[m]), total_results:calls.length === 1 ? 2 : items.length};
@@ -271,17 +279,22 @@ test('pending message -> one thread, short pages, plaintext cache, report and in
   assert.equal(calls[3].channel_id,defaults.channels[1]);
   assert.equal(starts.length,1);
   assert.equal(sent.length,2);
-  assert.equal(edits.length,0);
+  assert.equal(edits.length,1);
+  assert.equal(edits[0].id,'1');
+  assert.equal(edits[0].content,'已完成采集，共 2 条，耗时 18 分 32 秒。[查看报告](https://discord.com/channels/'+gid+'/'+messageId+'/2)');
+  assert.deepEqual(edits[0].allowedMentions.parse,[]);
   assert.match(sent[0].content,/正在启动采集…\n更新于 <t:\d+:T>，跑完会另发一条结果/);
   assert.equal(sent[0].files,undefined);
   assert.equal(job.posts[0],'1');
   assert.equal(job.reportId,'2');
   assert.match(sent[1].content,/采集完成，共 2 条记录，可以开始审核了/);
+  assert.match(sent[1].content,/用时 18 分 32 秒$/);
   assert.deepEqual(sent[1].allowedMentions.parse,[]);
   const html = sent[1].files[0].attachment.toString();
   assert.match(html,/abcd1234ef56/);
   assert.match(html,/test 120000000000000001/);
   assert.doesNotMatch(html,/secret/);
+  clock+=3600000;
   queue.resume(job,owner);
   await queue.idle();
   assert.equal(job.count,3);
@@ -290,6 +303,8 @@ test('pending message -> one thread, short pages, plaintext cache, report and in
   assert.equal(sent.length,3);
   assert.equal(job.reportId,'3');
   assert.match(sent[2].content,/采集完成，共 3 条记录，可以开始审核了/);
+  assert.match(sent[2].content,/用时 7 秒$/);
+  assert.equal(edits.at(-1).content,'已完成采集，共 3 条，耗时 7 秒。[查看报告](https://discord.com/channels/'+gid+'/'+messageId+'/3)');
   assert.match(sent[2].files[0].attachment.toString(),/test 120000000000000003/);
   assert.equal(new Set(sent.map(m=>m.nonce)).size,3);
   assert.ok(sent.every(m=>m.enforceNonce));
@@ -298,14 +313,18 @@ test('pending message -> one thread, short pages, plaintext cache, report and in
   assert.equal(edits.at(-1).id,'3');
   assert.equal(sent.length,3);
   assert.match(edits.at(-1).content,/已通过/);
+  assert.match(edits.at(-1).content,/用时 7 秒$/);
   assert.deepEqual(edits.at(-1).allowedMentions.parse,[]);
 });
 test('aborted search never commits late results, and cancelled task resumes at its own cursor', async t => {
   const store = memory(t);
+  let clock=0;
+  t.mock.method(performance,'now',()=>clock);
   let release, entered;
   const pending = new Promise(resolve=>{entered=resolve;});
   const calls = [];
   const search = {page:async ({before})=>{
+    clock+=1000;
     calls.push(before);
     if (calls.length === 1) return {messages:[hit('120000000000000002')]};
     if (calls.length === 2) {
@@ -317,16 +336,20 @@ test('aborted search never commits late results, and cancelled task resumes at i
   const queue = createQueue({store,search,delivery:output,guild,owner});
   const job = await queue.accept(app);
   await pending;
+  clock+=3000;
   queue.cancel(job);
   release({messages:[hit('120000000000000001')]});
   await queue.idle();
   assert.equal(job.state,'cancelled');
   assert.equal(store.records(job).length,1);
+  assert.equal(job.elapsedMs,5000);
+  clock+=3600000;
   queue.resume(job,owner);
   await queue.idle();
   assert.equal(job.state,'done');
   assert.equal(calls[2],calls[1]);
   assert.equal(job.count,1);
+  assert.equal(job.elapsedMs,7000);
 });
 test('manual delivery refuses a public review room before the first search', async t=>{
   const store = memory(t);
@@ -523,7 +546,7 @@ test('refreshing a legacy combined progress and report post never edits the old 
   queue.resume(job,owner);
   await queue.idle();
   assert.equal(job.state,'done');
-  assert.deepEqual(edits,[]);
+  assert.deepEqual(edits,['1']);
   assert.equal(sends.length,2);
   assert.equal(job.reportId,'2');
   assert.deepEqual(job.posts,['1']);
@@ -788,6 +811,37 @@ test('direct mixed and private-only pages advance without storing private messag
   assert.equal(job.count,2);
 });
 
+test('deleted progress cannot fail a delivered report, and wait and upload time are excluded',async t=>{
+  const store=memory(t), everyone={}, sent=[], edits=[];
+  const secondUser='100000000000000040';
+  let clock=0;
+  t.mock.method(performance,'now',()=>clock);
+  const channel={id:defaults.review,guildId:gid,type:ChannelType.GuildText,
+    permissionsFor:m=>({has:()=>m!==everyone && ![userId,secondUser].includes(m?.user?.id)}),
+    send:async p=>{
+      sent.push(p);
+      if (p.files) clock+=60000;
+      return {id:String(sent.length)};
+    },
+    messages:{edit:async (id,p)=>{
+      edits.push({id,content:p.content,sent:sent.length});
+      throw Object.assign(new Error(),{status:404,code:10008});
+    }}};
+  const g={...guild,roles:{...guild.roles,everyone},channels:{fetch:async id=>({...channel,id})}};
+  const queue=createQueue({store,guild:g,owner,delivery:createDelivery(g,store),
+    search:{page:async()=>{clock+=1500;return {messages:[]};}}});
+  const first=queue.manual(userId,owner);
+  const second=queue.manual(secondUser,owner);
+  await queue.idle();
+  assert.equal(sent.length,4);
+  assert.deepEqual(edits.map(e=>[e.id,e.sent]),[['1',2],['3',4]]);
+  for (const job of [first,second]) {
+    assert.equal(job.state,'done');
+    assert.equal(job.elapsedMs,3000);
+    assert.match(sent[Number(job.reportId)-1].content,/用时 3 秒$/);
+  }
+});
+
 test('manual refresh recovers missing progress, never on ordinary updates or forbidden edits', async t => {
   const store=memory(t);
   const everyone={};
@@ -821,7 +875,7 @@ test('manual refresh recovers missing progress, never on ordinary updates or for
   assert.equal(job.reportId,'4');
   assert.equal(sent[2].files,undefined);
   assert.ok(sent[3].files.length);
-  assert.deepEqual(edits,[]);
+  assert.deepEqual(edits,['1','3']);
 });
 
 test('delayed channel validation cannot overwrite settings after session replacement or job admission',async t=>{
@@ -945,7 +999,8 @@ test('sub-thread source and private sub-thread review validate membership, skip 
   assert.equal(job.postChannelId, reviewThreadId);
   assert.equal(sent.length, 2);
   assert.equal(job.reportId,'5555');
-  assert.equal(edits.length,0);
+  assert.equal(edits.length,1);
+  assert.ok(edits[0].content.endsWith('[查看报告](https://discord.com/channels/'+gid+'/'+reviewThreadId+'/5555)'));
 
   // Re-archive thread and verify decision update unarchives before editing.
   archived = true;

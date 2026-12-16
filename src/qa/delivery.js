@@ -153,6 +153,15 @@ function replyProgress(job) {
   }
   return text;
 }
+function duration(ms) {
+  const seconds = Math.floor(ms / 1000);
+  if (seconds < 1) return '不到 1 秒';
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  const rest = seconds % 60;
+  return [hours && hours + ' 小时', minutes && minutes + (rest ? ' 分' : ' 分钟'), rest && rest + ' 秒']
+    .filter(Boolean).join(' ');
+}
 function summary(guild, job) {
   const link = job.messageId ? '（[原申请](https://discord.com/channels/' + guild.id + '/' + job.source + '/' + job.messageId + ')）' : '';
   const applicant = '<@' + job.userId + '>' + (job.roleId ? ' 申请 <@&' + job.roleId + '>' : '');
@@ -170,7 +179,8 @@ function summary(guild, job) {
   }
   const updated = job.state === 'running'
     ? '\n更新于 <t:' + Math.floor(Date.now()/1000) + ':T>，跑完会另发一条结果' : '';
-  return header + '\n\n' + status + replyProgress(job) + (job.notice ? '\n' + job.notice : '') + updated;
+  const time = job.state === 'done' && Number.isFinite(job.elapsedMs) ? '\n用时 ' + duration(job.elapsedMs) : '';
+  return header + '\n\n' + status + replyProgress(job) + time + (job.notice ? '\n' + job.notice : '') + updated;
 }
 
 function createDelivery(guild, store) {
@@ -260,6 +270,13 @@ function createDelivery(guild, store) {
     if (!report && !job.posts[0]) return;
     await write(job, await destination(job), report ? 'report' : 0, summary(guild, job));
   }
+  async function finishProgress(job, target) {
+    const progressId = job.posts[0];
+    if (!progressId || !job.reportId || job.reportId === progressId || job.postChannelId !== target.id) return;
+    const link = 'https://discord.com/channels/' + guild.id + '/' + target.id + '/' + job.reportId;
+    const content = '已完成采集，共 ' + job.count + ' 条，耗时 ' + duration(job.elapsedMs) + '。[查看报告](' + link + ')';
+    await target.messages.edit(progressId, {content, allowedMentions:noMentions});
+  }
   async function upload(job, signal, actor, limit, messages) {
     const target = await destination(job, actor, true);
     signal.throwIfAborted();
@@ -295,6 +312,7 @@ function createDelivery(guild, store) {
       (job.retired ??= []).push(j);
       store.save(job);
     }
+    return target;
   }
   async function publish(job, signal, actor, messages = store.records(job)) {
     const limits = [guild.premiumTier === GuildPremiumTier.Tier3 ? CREATE_LIMIT : REPORT_LIMIT, FALLBACK_LIMIT];
@@ -315,7 +333,7 @@ function createDelivery(guild, store) {
     signal.throwIfAborted();
     await write(job, target, 0, summary(guild, job), undefined, actor ? signal : undefined);
   }
-  return { begin, publish, update, canReadReplies };
+  return { begin, publish, update, finishProgress, canReadReplies };
 }
 
 module.exports = { Notice, createDelivery, destinations, labels, loadAnswerChannel, loadDestination, resolveChannels, splitReports, summary, replyProgress };
