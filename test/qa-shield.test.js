@@ -98,6 +98,34 @@ test('both applications enqueue for the same person, deduplicate votes and updat
   assert.equal(access(store.config,owner,{user:{id:userId},member:{roles:[role,volunteer]}}),0);
 });
 
+test('Parliament volunteer vote uses the full role name, keeps AI and queues only once',async t=>{
+  const g=roleGuild(), store=memory(t);
+  g.roles.cache.get(volunteer).name='答疑区志愿者';
+  const message=volunteerCard('🗳️ 投票中');
+  const embed=message.embeds[0];
+  embed.title='📜 身份组申请：答疑区志愿者';
+  embed.footer.text='申请编号 ab12cd34ef56';
+  embed.fields.push({name:'待审核',value:'1'},{name:'支持票数',value:'0 / 5'});
+  const parsed=parseApplication(message,store.config,g);
+  assert.equal(parsed.applicationId,'ab12cd34ef56');
+  assert.equal(parsed.userId,userId);
+  assert.equal(parsed.roleId,volunteer);
+  assert.equal(parsed.decision,'待审核');
+  const queue=createQueue({store,guild:g,owner,search:{page:async()=>({messages:[]})},delivery:output});
+  await queue.accept(parsed);
+  embed.fields.at(-1).value='1 / 5';
+  await queue.accept(parseApplication(message,store.config,g));
+  await queue.idle();
+  assert.equal(store.jobs.length,1);
+  assert.equal(parseApplication(card(),{...defaults,role:volunteer},g).roleId,role);
+  assert.equal(parseApplication(message,{...defaults,role},g).roleId,volunteer);
+  assert.equal(parseApplication(message,{...defaults,applicationRoleIds:[role]},g),undefined);
+  g.roles.cache.get(unrelated).name='答疑志愿者';
+  assert.deepEqual(applicationRoles(defaults,g).ids,[role,volunteer]);
+  g.roles.cache.set('100000000000000011',{name:'答疑区志愿者'});
+  assert.deepEqual(applicationRoles(defaults,g),{ids:[role],unresolved:['答疑区志愿者']});
+});
+
 test('legacy role ID remains pinned, volunteers match only by exact unique name or explicit ID',()=>{
   const g=roleGuild();
   const switched={...defaults,role:volunteer};

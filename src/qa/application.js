@@ -3,7 +3,8 @@
 const ID = /^[1-9]\d{16,19}$/;
 const MAX_APPLICATION_ROLES = 10;
 const AI_ROLE = '类脑自研答疑AI';
-const VOLUNTEER_ROLE = '答疑志愿者';
+const VOLUNTEER_ROLE = '答疑区志愿者';
+const LEGACY_VOLUNTEER_ROLE = '答疑志愿者';
 function initialConfig(env) {
   const source = env.QA_SOURCE_CHANNEL_ID?.trim();
   const review = env.QA_REVIEW_CHANNEL_ID?.trim() || source;
@@ -24,10 +25,15 @@ function applicationRoles(config, guild) {
   const names = [];
   if (!explicit) {
     const ai = config.roleName || AI_ROLE;
-    if (!config.role) names.push(ai, VOLUNTEER_ROLE);
+    // Only fall back to the short name if the full name is absent.
+    const roleNames = new Set([...guild.roles.cache.values()].map(role => role.name));
+    const volunteer = !roleNames.has(VOLUNTEER_ROLE) && roleNames.has(LEGACY_VOLUNTEER_ROLE)
+      ? LEGACY_VOLUNTEER_ROLE : VOLUNTEER_ROLE;
+    if (!config.role) names.push(ai, volunteer);
     else {
       pinned.push(config.role);
-      names.push(guild.roles.cache.get(config.role)?.name === VOLUNTEER_ROLE ? ai : VOLUNTEER_ROLE);
+      const pinnedName = guild.roles.cache.get(config.role)?.name;
+      names.push([VOLUNTEER_ROLE, LEGACY_VOLUNTEER_ROLE].includes(pinnedName) ? ai : volunteer);
     }
   }
   const ids = new Set();
