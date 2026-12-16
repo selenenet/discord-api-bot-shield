@@ -8,10 +8,10 @@ This document describes the current code in this repository. Keep it accurate if
 |---|---:|---:|---|
 | Guild Members / Server Members Intent | Yes (`GatewayIntentBits.GuildMembers`) | Yes, for configured roster features | Fetch the members holding administrator-selected management roles, and track role/member changes to maintain the roster and appointment history. |
 | Guild Message Reactions | Yes (`GatewayIntentBits.GuildMessageReactions`) | Yes, for the opt-in reaction cleanup feature | Compare the message author ID and added emoji with administrator-configured rules, then remove only the matching emoji reaction from that message. The message and other emoji reactions remain untouched. |
-| Message Content Intent | No | No | The bot does not read message text. It uses interactions and reaction events; the reaction cleanup checks only author/emoji metadata and does not scan ordinary message content. |
+| Message Content Intent | Only with QA_ENABLED=1 | Required for 盾构 | Reads application embeds and scoped Q&A message text for human review. |
 | Guild Presences / Presence Intent | No | No | No online status, activity, or presence feature exists. |
 
-The project enables `Guilds`, `GuildMembers`, and the non-privileged `GuildMessageReactions` intent. Do not claim a need for Message Content or Presence access based on this code.
+The default deployment uses Guilds, GuildMembers, GuildModeration and GuildMessageReactions. The optional 盾构 module adds GuildMessages and MessageContent.
 
 ## Paste-ready application text: Server Members Intent
 
@@ -25,9 +25,9 @@ The project enables `Guilds`, `GuildMembers`, and the non-privileged `GuildMessa
 
 ## Message Content Intent: recommendation and explanation
 
-**Do not request this intent for the current code.** The bot receives commands through Discord interactions and does not subscribe to `GatewayIntentBits.MessageContent`. Its reaction cleanup feature listens for reaction events, compares only the configured message author IDs and emoji IDs/names, and removes only a matching emoji reaction. It does not read or scan message text. The `/提问` command and external AI API integration have been removed.
+Leave this intent off in the default deployment. Reaction cleanup only needs metadata.
 
-If the Developer Portal currently has Message Content enabled, turn it off for least privilege unless the code is changed to add a genuine feature that cannot reasonably use interactions, and that feature is disclosed to users. Do not tell Discord reviewers that this bot scans or moderates all messages; it currently does not.
+For 盾构, disclose the source application's embeds, staff-triggered searches, authorized channels, gateway providers, report audience, storage and retention. See [the deployment guide](docs/qa-shield.md). Adapt the examples below to the deployed intents.
 
 ## Evidence checklist for screenshots or a short demo
 
@@ -37,7 +37,7 @@ Capture a short, unedited demonstration in a private test server using test acco
 2. Show the bot listing only human members with that role and omitting bot accounts.
 3. Show a test member receiving/removing that role and the bot updating its roster/announcement.
 4. Show the interaction-based command list. For reaction cleanup, demonstrate that a configured emoji is removed while the message and a different emoji remain; do not expose message text or private member information.
-5. In Developer Portal, show Server Members enabled and Message Content/Presence disabled. Hide the application ID if desired; never show a Bot Token, API key, `.env`, or real users' private information.
+5. Show the deployed intents. Hide credentials, environment files and members' private information.
 
 Do not stage a demo with real disciplinary records, private channel contents, real reasons, or identifiable members unless they have agreed to appear in review evidence.
 

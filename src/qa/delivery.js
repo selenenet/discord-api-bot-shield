@@ -1,0 +1,287 @@
+'use strict';
+
+const { ChannelType, GuildPremiumTier } = require('discord.js');
+const { createHash } = require('node:crypto');
+const { renderReport } = require('./report');
+const { parseApplication } = require('./application');
+
+const noMentions = { parse: [], repliedUser: false };
+const read = ['ViewChannel', 'ReadMessageHistory'];
+const destinations = [ChannelType.GuildText, ChannelType.PublicThread, ChannelType.PrivateThread, ChannelType.AnnouncementThread];
+class Notice extends Error {}
+function requireAccess(channel, member, permissions) {
+  if (!channel?.permissionsFor(member)?.has(permissions)) {
+    throw new Notice('缺少频道访问、历史读取或投递权限，请核对设置。');
+  }
+}
+// discord.js permissionsFor() on a private thread returns the parent's
+// permissions. Actual visibility also depends on membership or ManageThreads.
+async function privateAccess(thread, member) {
+  const permissions = thread.permissionsFor(member);
+  if (!permissions) throw new Notice('无法核实私密子区权限。');
+  if (!permissions.has('ViewChannel')) return false;
+  if (permissions.has('ManageThreads')) return true;
+  const id = member?.id ?? member?.user?.id;
+  if (!id) throw new Notice('无法核实私密子区成员。');
+  try {
+    const result = await thread.members.fetch({member:id, force:true, cache:false});
+    if (result?.id !== id) throw new Notice('无法核实私密子区成员。');
+    return true;
+  } catch (error) {
+    if (error.status === 404 && error.code === 10007) return false;
+    throw new Notice('无法核实私密子区成员，请检查 Bot 的访问权限。');
+  }
+}
+
+async function fetchChannel(guild, id) {
+  try {
+    const channel = await guild.channels.fetch(id, {force:true});
+    if (channel?.guildId === guild.id) return channel;
+  } catch (error) {
+    if (error.code !== 'GuildChannelUnowned' && ![403,404].includes(error.status)) throw error;
+  }
+  throw new Notice('本服找不到频道 ' + id + ' 或 Bot 无权访问，请在系统设置选择本服频道。');
+}
+
+async function loadChannel(guild, id, actor) {
+  const channel = await fetchChannel(guild, id);
+  if (channel.isThread?.()) {
+    await fetchChannel(guild, channel.parentId);
+  }
+  for (const member of actor ? [guild.members.me, actor] : [guild.members.me]) {
+    requireAccess(channel, member, read);
+    if (channel.type === ChannelType.PrivateThread && !await privateAccess(channel, member)) {
+      throw new Notice('Bot 和操作者需要有权访问指定私密子区。');
+    }
+  }
+  return channel;
+}
+
+async function loadDestination(guild, id, actor, review = false) {
+  const target = await loadChannel(guild, id, actor);
+  if (!destinations.includes(target.type)) throw new Notice('请选择文字频道或具体子区，论坛请填写帖子 ID。');
+  if (!review) {
+    if (target.type === ChannelType.PrivateThread && !target.archived && !target.joined && target.join) {
+      await target.join().catch(() => {});
+    }
+    return target;
+  }
+  if (target.type !== ChannelType.PrivateThread && target.permissionsFor(guild.roles.everyone)?.has('ViewChannel') !== false) {
+    throw new Notice('审核区不能对全员开放，公开子区的父频道也须限制访问。');
+  }
+  if (target.isThread?.() && target.locked) {
+    throw new Notice('审核子区已锁定，请先解锁子区。');
+  }
+  requireAccess(target, guild.members.me, ['AttachFiles', target.isThread?.() ? 'SendMessagesInThreads' : 'SendMessages']);
+  return target;
+}
+
+async function loadAnswerChannel(guild, id, actor) {
+  const channel = await loadChannel(guild, id, actor);
+  if (![ChannelType.GuildText, ChannelType.GuildForum, ChannelType.GuildAnnouncement].includes(channel.type)) {
+    throw new Notice('答疑区仅支持文字、公告或论坛父频道。');
+  }
+  return channel;
+}
+
+async function resolveChannels(guild, job, actor) {
+  const target = await loadDestination(guild, job.review, actor, true);
+  const applicant = await guild.members.fetch({user:job.userId, force:true});
+  const visible = target.type === ChannelType.PrivateThread ? await privateAccess(target, applicant)
+    : target.permissionsFor(applicant)?.has('ViewChannel') !== false;
+  if (applicant.user.bot || visible) {
+    throw new Notice('请选择普通成员，并确保申请人不可查看审核区。');
+  }
+  if (!target.isThread?.() && job.messageId && job.review === job.source) {
+    requireAccess(target, guild.members.me, ['CreatePublicThreads', 'SendMessagesInThreads']);
+  }
+  for (const { channelId } of job.scopes) {
+    await loadAnswerChannel(guild, channelId, actor);
+  }
+  return target;
+}
+
+const MiB = 1024 * 1024;
+const REPORT_LIMIT = 20 * MiB;
+const CREATE_LIMIT = 24 * MiB; // Leave room for the multipart body in the 25 MiB request.
+const BOOSTED_EDIT_LIMIT = 40 * MiB;
+const FALLBACK_LIMIT = 8 * MiB;
+function splitReports(data, limit = REPORT_LIMIT) {
+  const parts = [];
+  const currentLimit = () => parts.length ? Math.min(limit, CREATE_LIMIT) : limit;
+  function append(messages) {
+    const html = Buffer.from(renderReport({...data, messages}));
+    if (html.length <= currentLimit()) {
+      parts.push(html);
+      return;
+    }
+    if (messages.length < 2) throw new Notice('一条记录已超出附件限制。');
+    const mid = Math.floor(messages.length / 2);
+    append(messages.slice(0, mid));
+    append(messages.slice(mid));
+  }
+  // Bound intermediate strings for very large histories. Only the rendered
+  // UTF-8 size is authoritative, including escaping, CSS and signed URLs.
+  let start = 0, budget = 0;
+  for (const [i, message] of data.messages.entries()) {
+    const bytes = 1024 + Buffer.byteLength(JSON.stringify(message) || '');
+    if (i > start && budget + bytes > Math.max(REPORT_LIMIT,currentLimit())) {
+      append(data.messages.slice(start, i));
+      start = i;
+      budget = 0;
+    }
+    budget += bytes;
+  }
+  append(data.messages.slice(start));
+  return parts;
+}
+
+const labels = { queued:'等待采集', running:'采集中', done:'采集完成', failed:'采集未完成', cancelled:'已停止' };
+function replyProgress(job) {
+  const r = job.replies;
+  if (!r) return '';
+  if (!r.level) return job.state === 'running' ? '\n正在核对旧版引用关系' : '';
+  return '\n引用原文 · ' + (job.state === 'running' ? '第 ' + r.level + ' 层 · ' : '') +
+    r.resolved + '/' + r.total + ' 条已处理' + (r.missing ? ' · ' + r.missing + ' 条不可用' : '');
+}
+function summary(guild, job) {
+  const link = job.messageId ? ' · [原申请](https://discord.com/channels/' + guild.id + '/' + job.source + '/' + job.messageId + ')' : '';
+  return '**答疑记录 · ' + job.applicationId + '**' + link + '\n申请人 <@' + job.userId + '> · ' +
+    job.decision + '\n' + labels[job.state] + ' · ' + job.count + ' 条' +
+    (job.state === 'done' ? ' · 供人工审核' : ' · 暂非完整结果') +
+    replyProgress(job) +
+    (job.notice ? '\n' + job.notice : '');
+}
+
+function createDelivery(guild, store) {
+  async function canReadReplies(channelId, parentId, actor) {
+    try {
+      if (channelId === parentId) {
+        const parent = await loadAnswerChannel(guild,parentId,actor);
+        return parent.id === channelId && parent.type !== ChannelType.GuildForum;
+      }
+      const thread = await fetchChannel(guild,channelId);
+      if (thread.id !== channelId || thread.parentId !== parentId ||
+          ![ChannelType.PublicThread,ChannelType.AnnouncementThread].includes(thread.type)) return false;
+      await loadAnswerChannel(guild,parentId,actor);
+      requireAccess(thread,guild.members.me,read);
+      if (actor) requireAccess(thread,actor,read);
+      return true;
+    } catch (error) {
+      if (error instanceof Notice) return false;
+      throw error;
+    }
+  }
+  async function destination(job, actor, collecting = false) {
+    const target = await resolveChannels(guild, job, actor);
+    if (!job.messageId) return target;
+    const source = job.source === job.review ? target : await loadDestination(guild, job.source, actor);
+    const message = await source.messages.fetch({message: job.messageId, force: true, cache: false});
+    if (collecting) {
+      const app = parseApplication(message, store.config, guild);
+      if (!app || app.userId !== job.userId || app.roleId !== job.roleId || app.applicationId !== job.applicationId) {
+        throw new Notice('原申请无法核对，请检查原消息。');
+      }
+      if (app.decision !== '待审核') {
+        job.decision = app.decision;
+        throw new Notice('原申请已结束，停止自动采集。');
+      }
+    }
+    if (job.review !== job.source || target.isThread?.()) return target;
+    const thread = message.hasThread
+      ? await guild.channels.fetch(job.messageId, {force:true})
+      : await message.startThread({ name: '答疑盾构 · ' + job.applicationId });
+    if (!thread.isThread() || thread.parentId !== target.id || thread.id !== job.messageId || thread.locked) {
+      throw new Notice('申请讨论串不可用或已锁定。');
+    }
+    return thread;
+  }
+
+  async function write(job, target, index, content, files, recoverSignal) {
+    const payload = { content, allowedMentions: noMentions, ...(files ? { files, attachments: [] } : {}) };
+    const previous = job.posts[index];
+    if (previous) {
+      if (target.isThread?.() && target.archived && target.setArchived) await target.setArchived(false);
+      try {
+        await target.messages.edit(previous, payload);
+        return;
+      } catch (error) {
+        // Recreate only on explicit operator recovery, never a status update
+        // or an ambiguous error such as a timeout or a permissions failure.
+        if (!recoverSignal || error.status !== 404 || error.code !== 10008) throw error;
+        recoverSignal.throwIfAborted();
+      }
+    }
+    const key = job.id + ':' + index + (previous ? ':' + previous : '');
+    const nonce = createHash('sha256').update(key).digest('hex').slice(0, 24);
+    const post = await target.send({ ...payload, nonce, enforceNonce: true });
+    job.postChannelId = target.id;
+    job.posts[index] = post.id;
+    store.save(job);
+  }
+  async function update(job) {
+    if (!job.posts[0]) return;
+    await write(job, await destination(job), 0, summary(guild, job));
+  }
+  async function upload(job, signal, actor, limit, messages) {
+    const target = await destination(job, actor, true);
+    signal.throwIfAborted();
+    const reports = splitReports({ guildId: guild.id, userId: job.userId,
+      applicationId: job.applicationId, messages }, limit);
+    // One bounded file per upload. Only mark the first post complete after
+    // all continuations succeeded, and reuse their IDs on retry.
+    for (let step = 1; step <= reports.length; step++) {
+      const i = step % reports.length;
+      signal.throwIfAborted();
+      const files = [{ name:'qa-' + job.applicationId + '-' + (i + 1) + '.html', attachment:reports[i] }];
+      const content = i ? '答疑记录 · ' + job.applicationId : summary(guild, { ...job, state: 'done' });
+      const part = reports.length > 1 ? ' · 第 ' + (i + 1) + '/' + reports.length + ' 份' : '';
+      await write(job, target, i, content + part, files, actor && i ? signal : undefined);
+      if (job.retired?.includes(i)) {
+        job.retired = job.retired.filter(index => index !== i);
+        store.save(job);
+      }
+    }
+    // Keep old parts intact until the replacement is accepted. A failed
+    // cleanup can be retried on the next update without reposting the files.
+    for (let j = reports.length; j < job.posts.length; j++) {
+      if (!job.posts[j] || job.retired?.includes(j)) continue;
+      signal.throwIfAborted();
+      try {
+        await write(job, target, j, '答疑记录已合并，请查看最新报告。', []);
+      } catch (error) {
+        if (error.status !== 404 || error.code !== 10008) {
+          job.notice = '新版已投递，部分旧分卷未能标记为合并，请以新版为准。';
+          continue;
+        }
+        job.posts[j] = null;
+      }
+      (job.retired ??= []).push(j);
+      store.save(job);
+    }
+  }
+  async function publish(job, signal, actor, messages = store.records(job)) {
+    const limits = guild.premiumTier === GuildPremiumTier.Tier3
+      ? [...(job.posts[0] ? [BOOSTED_EDIT_LIMIT] : []), CREATE_LIMIT, FALLBACK_LIMIT]
+      : [REPORT_LIMIT, FALLBACK_LIMIT];
+    for (const [index,limit] of limits.entries()) {
+      if (job.reportLimit && limit > job.reportLimit) continue;
+      try {
+        return await upload(job, signal, actor, limit, messages);
+      } catch (error) {
+        if (!limits[index+1] || (error.status !== 413 && error.code !== 40005)) throw error;
+        signal.throwIfAborted();
+        job.reportLimit = limits[index+1];
+        store.save(job);
+      }
+    }
+  }
+  async function begin(job, actor, signal) {
+    const target = await destination(job, actor, true);
+    signal.throwIfAborted();
+    await write(job, target, 0, summary(guild, job), undefined, actor ? signal : undefined);
+  }
+  return { begin, publish, update, canReadReplies };
+}
+
+module.exports = { Notice, createDelivery, destinations, labels, loadAnswerChannel, loadDestination, resolveChannels, splitReports, summary, replyProgress };
