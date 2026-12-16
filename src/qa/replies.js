@@ -1,26 +1,38 @@
 'use strict';
-const { abortable } = require('./search');
+const { abortable, embeddedReply, replyIdFor } = require('./search');
 
 const DEPTH = 3;
+const HINT_TTL_MS = 5 * 60 * 1000;
 const validId = value => typeof value === 'string' && /^[1-9]\d{0,19}$/.test(value) &&
   BigInt(value) <= 18446744073709551615n;
 
-// A forward, thread starter or cross-channel reference is not a reply chain.
-function replyIdFor(message, guildId) {
-  const ref = message.message_reference;
-  if (!ref || (message.type !== undefined && message.type !== 19) ||
-      (ref.type !== undefined && ref.type !== 0) ||
-      (ref.guild_id !== undefined && ref.guild_id !== guildId) ||
-      (ref.channel_id !== undefined && ref.channel_id !== message.channel_id) ||
-      !validId(ref.message_id) || ref.message_id === message.id) return null;
-  return ref.message_id;
+const key = (channel, id) => channel + '/' + id;
+
+// Keep only this run's candidates in memory. A hit isn't a cache entry
+// until the traversal reaches it and authorizes its channel.
+function rememberReply(hints, message, guildId) {
+  if (message.referenced_message === null) {
+    const id = replyIdFor(message,guildId);
+    if (id) hints.delete(key(message.channel_id,id));
+    return;
+  }
+  const reply = embeddedReply(message,guildId);
+  if (reply) hints.set(key(reply.channel_id,reply.id),{reply,at:performance.now()});
 }
 
-const key = (channel, id) => channel + '/' + id;
+function captureReplies(search, guildId, enabled = true) {
+  const hints = new Map();
+  async function page(input) {
+    const result = await search.page(input);
+    if (enabled) for (const message of result.messages) rememberReply(hints,message,guildId);
+    return result;
+  }
+  return { page, hints };
+}
 
 // Each layer is deduplicated before dispatch. Keep each source serial and
 // drain all workers before returning control to the job's cancellation path.
-async function collectReplies({ job, messages, store, search, guildId, signal, canRead, onProgress }) {
+async function collectReplies({ job, messages, store, search, guildId, signal, canRead, onProgress, hints=new Map() }) {
   const roots = messages.filter(m => validId(m.replyId));
   if (!roots.length) return;
   const parents = new Set(job.scopes.map(s=>s.channelId));
@@ -28,7 +40,10 @@ async function collectReplies({ job, messages, store, search, guildId, signal, c
   const sources = search.sources();
   const controller = new AbortController();
   const requestSignal = AbortSignal.any([signal,controller.signal]);
-  const progress = job.replies = { level:0, total:0, resolved:0, missing:0 };
+  const progress = job.replies = {
+    level:0, total:0, resolved:0, missing:0, cached:0, embedded:0,
+    lookups:Object.fromEntries(sources.map(source=>[source,0])),
+  };
   async function allowed({channelId,parentId}) {
     const channel = key(parentId,channelId);
     if (!permissions.has(channel)) {
@@ -41,11 +56,14 @@ async function collectReplies({ job, messages, store, search, guildId, signal, c
   }
   async function distribute(work, processItem) {
     let firstError;
-    const run = async (source, index) => {
+    // Claim only unstarted items. Once claimed, all waits and retries
+    // belong to that same source. No duplicate work on slow responses.
+    let cursor = 0;
+    const run = async source => {
       try {
-        for (let i=index; i<work.length; i+=sources.length) {
+        while (cursor < work.length) {
           requestSignal.throwIfAborted();
-          await processItem(work[i],source);
+          await processItem(work[cursor++],source);
           onProgress();
         }
       } catch (error) {
@@ -60,6 +78,7 @@ async function collectReplies({ job, messages, store, search, guildId, signal, c
   async function fetchOriginal({channelId,id},source) {
     const result = await search.message({guildId,channelId,messageId:id,source,signal:requestSignal});
     requestSignal.throwIfAborted();
+    progress.lookups[source]++;
     return result;
   }
 
@@ -71,6 +90,7 @@ async function collectReplies({ job, messages, store, search, guildId, signal, c
       return;
     }
     const original = await fetchOriginal(root,source);
+    if (!job.refreshReplies && original?.author.id === job.userId) rememberReply(hints,original,guildId);
     root.replyId = original?.author.id === job.userId ? replyIdFor(original,guildId) : null;
     store.checkReference(job,root);
   });
@@ -80,10 +100,17 @@ async function collectReplies({ job, messages, store, search, guildId, signal, c
     id:m.id, content:m.content, applicant:true, replyId:m.replyId,
   });
   const used = new Set();
+  const pending = [];
+  function flush() {
+    if (!pending.length) return;
+    store.saveReplies(job,pending);
+    pending.length = 0;
+  }
   let frontier = roots.filter(m=>m.replyId).map(root=>({root, id:root.replyId, seen:new Set([root.id])}));
   for (let level=1; level<=DEPTH && frontier.length; level++) {
     signal.throwIfAborted();
     progress.level = level;
+    progress.rate = 0;
     const targets = new Map();
     for (const {root,id} of frontier) {
       const k = key(root.channelId,id);
@@ -92,18 +119,37 @@ async function collectReplies({ job, messages, store, search, guildId, signal, c
     }
     progress.total += targets.size;
     onProgress();
-    await distribute([...targets],async ([k,target],source)=>{
-      if (!await allowed(target)) cache.set(k,null);
-      if (!cache.has(k)) {
-        const m = await fetchOriginal(target,source);
-        const reply = m && { id:target.id, channelId:target.channelId, content:m.content,
-          applicant:m.author.id===job.userId, replyId:replyIdFor(m,guildId) };
-        if (reply) store.saveReply(job,reply);
-        cache.set(k,reply);
-      }
-      if (!cache.get(k)) progress.missing++;
-      progress.resolved++;
-    });
+    const started = performance.now();
+    const previous = progress.resolved;
+    try {
+      await distribute([...targets],async ([k,target],source)=>{
+        if (!await allowed(target)) cache.set(k,null);
+        else if (cache.has(k)) progress.cached++;
+        else {
+          const candidate = hints.get(k);
+          const hint = !job.refreshReplies && candidate && performance.now()-candidate.at < HINT_TTL_MS
+            ? candidate.reply : null;
+          const m = hint ?? await fetchOriginal(target,source);
+          requestSignal.throwIfAborted();
+          if (hint) progress.embedded++;
+          else if (!job.refreshReplies && m && level < DEPTH) rememberReply(hints,m,guildId);
+          const reply = m && { id:target.id, channelId:target.channelId, content:m.content,
+            applicant:m.author.id===job.userId, replyId:replyIdFor(m,guildId) };
+          if (reply) pending.push(reply);
+          cache.set(k,reply);
+          if (pending.length >= 25) flush();
+        }
+        hints.delete(k);
+        if (!cache.get(k)) progress.missing++;
+        progress.resolved++;
+        const elapsed = performance.now() - started;
+        progress.rate = elapsed >= 1000 ? (progress.resolved - previous)*1000/elapsed : 0;
+      });
+    } finally {
+      // Workers have settled, including on cancellation. Keep completed
+      // replies for resume, never hold a SQLite transaction across awaits.
+      flush();
+    }
     const next = [];
     for (const entry of frontier) {
       const {root,id,seen} = entry;
@@ -119,4 +165,4 @@ async function collectReplies({ job, messages, store, search, guildId, signal, c
   }
 }
 
-module.exports = { collectReplies, replyIdFor };
+module.exports = { collectReplies, replyIdFor, captureReplies };

@@ -36,15 +36,17 @@ function object(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function validateMessage(body, scope, source) {
-  if (!object(body) || !id(body.id) || !id(body.channel_id) || !id(body.author?.id) ||
-      (body.guild_id !== undefined && !id(body.guild_id)) || typeof body.content !== 'string') {
-    throw failure('PROTOCOL', source);
-  }
-  if (body.id !== scope.messageId || body.channel_id !== scope.channelId ||
-      (body.guild_id !== undefined && body.guild_id !== scope.guildId)) {
-    throw failure('SCOPE', source);
-  }
+function replyIdFor(message, guildId) {
+  const ref = message?.message_reference;
+  if (!ref || (message.type !== undefined && message.type !== 19) ||
+      (ref.type !== undefined && ref.type !== 0) ||
+      (ref.guild_id !== undefined && ref.guild_id !== guildId) ||
+      (ref.channel_id !== undefined && ref.channel_id !== message.channel_id) ||
+      !id(ref.message_id) || ref.message_id === message.id) return null;
+  return ref.message_id;
+}
+
+function compactMessage(body) {
   const message = { id: body.id, channel_id: body.channel_id, author: { id: body.author.id }, content: body.content };
   const reference = body.message_reference;
   if ((body.type === undefined || body.type === 19) &&
@@ -56,6 +58,41 @@ function validateMessage(body, scope, source) {
     if (reference.guild_id !== undefined) message.message_reference.guild_id = reference.guild_id;
     if (Number.isSafeInteger(reference.type) && reference.type >= 0) message.message_reference.type = reference.type;
   }
+  return message;
+}
+
+// Extract a candidate only. The traversal checks access before using it.
+function embeddedReply(message, guildId) {
+  if (!object(message) || !id(guildId) || !id(message.id) || !id(message.channel_id) ||
+      (message.guild_id !== undefined && message.guild_id !== guildId) ||
+      !object(message.message_reference) || Object.hasOwn(message, 'message_snapshots')) return null;
+  const replyId = replyIdFor(message, guildId);
+  if (!replyId) return null;
+  const reply = message.referenced_message;
+  if (!object(reply) || reply.id !== replyId || reply.channel_id !== message.channel_id ||
+      (reply.guild_id !== undefined && reply.guild_id !== guildId) ||
+      !object(reply.author) || !id(reply.author.id) ||
+      typeof reply.content !== 'string' || !reply.content.trim() ||
+      (reply.type === 19 && !replyIdFor(reply,guildId)) ||
+      reply.message_reference?.type === 1 || Object.hasOwn(reply, 'message_snapshots')) return null;
+
+  const compact = compactMessage(reply);
+  if (!replyIdFor(compact, guildId)) delete compact.message_reference;
+  return compact;
+}
+
+function validateMessage(body, scope, source) {
+  if (!object(body) || !id(body.id) || !id(body.channel_id) || !id(body.author?.id) ||
+      (body.guild_id !== undefined && !id(body.guild_id)) || typeof body.content !== 'string') {
+    throw failure('PROTOCOL', source);
+  }
+  if (body.id !== scope.messageId || body.channel_id !== scope.channelId ||
+      (body.guild_id !== undefined && body.guild_id !== scope.guildId)) {
+    throw failure('SCOPE', source);
+  }
+  const message = compactMessage(body);
+  const reply = embeddedReply(body, scope.guildId);
+  if (reply) message.referenced_message = reply;
   return message;
 }
 
@@ -529,4 +566,4 @@ function createSearch({
   return { page, message, boundary, probe, status, sources: () => enabled.map(source => source.name) };
 }
 
-module.exports = { createSearch, abortable };
+module.exports = { createSearch, abortable, embeddedReply, replyIdFor };

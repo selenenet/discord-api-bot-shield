@@ -1,7 +1,7 @@
 'use strict';
 const { DatabaseSync } = require('node:sqlite');
 const { safeMedia } = require('./attachments');
-const { replyIdFor } = require('./replies');
+const { replyIdFor } = require('./search');
 const { mkdirSync, chmodSync } = require('node:fs');
 const path = require('node:path');
 
@@ -193,12 +193,23 @@ function initialize(db, defaults, decryptLegacy, guildId) {
   function records(job) {
     return db.prepare('SELECT data FROM records WHERE job=? ORDER BY length(mid),mid').all(job.id).map(r => JSON.parse(r.data));
   }
+  function saveReplies(job,replies) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const reply of replies) putReply.run(job.id,reply.channelId,reply.id,JSON.stringify(reply));
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  }
   return {
     jobs, config, configure, save, savePage, saveShardPage, completeScope, records, prune,
     replies: job => getReplies.all(job.id).map(row=>JSON.parse(row.data)),
     clearReplies: job => deleteReplies.run(job.id),
     checkReference: (job,m) => setReference.run(m.replyId,job.id,m.id,m.channelId),
-    saveReply: (job,reply) => putReply.run(job.id,reply.channelId,reply.id,JSON.stringify(reply)),
+    saveReplies,
+    saveReply: (job,reply) => saveReplies(job,[reply]),
     session: uid => getSession.get(uid)?.token,
     setSession: (uid, token) => putSession.run(uid, token, Date.now()),
     close: () => db.close(),

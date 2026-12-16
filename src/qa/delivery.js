@@ -141,8 +141,18 @@ function replyProgress(job) {
   const r = job.replies;
   if (!r) return '';
   if (!r.level) return job.state === 'running' ? '\n正在核对旧版引用关系' : '';
-  return '\n引用原文 · ' + (job.state === 'running' ? '第 ' + r.level + ' 层 · ' : '') +
+  let text = '\n引用原文 · ' + (job.state === 'running' ? '第 ' + r.level + ' 层 · ' : '') +
     r.resolved + '/' + r.total + ' 条已处理' + (r.missing ? ' · ' + r.missing + ' 条不可用' : '');
+  if (job.state === 'running' && r.lookups) {
+    text += '\n复用 ' + (r.cached+r.embedded) + ' 条 · 单查 ' +
+      Object.values(r.lookups).reduce((a,b)=>a+b,0) + ' 条';
+    if (r.rate > 0 && r.total > r.resolved) {
+      const seconds = Math.ceil((r.total-r.resolved)/r.rate);
+      text += ' · 本层均速 ' + r.rate.toFixed(1) + ' 条/秒 · 本层约剩 ' +
+        (seconds >= 60 ? Math.ceil(seconds/60) + ' 分钟' : seconds + ' 秒');
+    }
+  }
+  return text;
 }
 function summary(guild, job) {
   const link = job.messageId ? ' · [原申请](https://discord.com/channels/' + guild.id + '/' + job.source + '/' + job.messageId + ')' : '';
@@ -154,16 +164,28 @@ function summary(guild, job) {
 }
 
 function createDelivery(guild, store) {
-  async function canReadReplies(channelId, parentId, actor) {
+  async function canReadReplies(channelId, parentId, actor, parents = new Map()) {
+    // Share in-flight checks only within this job and actor. Keep thread
+    // verification independent, and always re-check on final delivery.
+    function parentAccess() {
+      const cached = parents.get(parentId);
+      if (cached && Date.now() - cached.at < 30000) return cached.result;
+      const result = loadAnswerChannel(guild,parentId,actor).catch(error=>{
+        if (parents.get(parentId)?.result === result) parents.delete(parentId);
+        throw error;
+      });
+      parents.set(parentId,{at:Date.now(),result});
+      return result;
+    }
     try {
       if (channelId === parentId) {
-        const parent = await loadAnswerChannel(guild,parentId,actor);
+        const parent = await parentAccess();
         return parent.id === channelId && parent.type !== ChannelType.GuildForum;
       }
       const thread = await fetchChannel(guild,channelId);
       if (thread.id !== channelId || thread.parentId !== parentId ||
           ![ChannelType.PublicThread,ChannelType.AnnouncementThread].includes(thread.type)) return false;
-      await loadAnswerChannel(guild,parentId,actor);
+      await parentAccess();
       requireAccess(thread,guild.members.me,read);
       if (actor) requireAccess(thread,actor,read);
       return true;
