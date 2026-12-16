@@ -147,7 +147,7 @@ function replyProgress(job) {
 function summary(guild, job) {
   const link = job.messageId ? ' · [原申请](https://discord.com/channels/' + guild.id + '/' + job.source + '/' + job.messageId + ')' : '';
   return '**答疑记录 · ' + job.applicationId + '**' + link + '\n申请人 <@' + job.userId + '> · ' +
-    job.decision + '\n' + labels[job.state] + ' · ' + job.count + ' 条' +
+    (job.roleId ? '<@&' + job.roleId + '> · ' : '') + job.decision + '\n' + labels[job.state] + ' · ' + job.count + ' 条' +
     (job.state === 'done' ? ' · 供人工审核' : ' · 暂非完整结果') +
     replyProgress(job) +
     (job.notice ? '\n' + job.notice : '');

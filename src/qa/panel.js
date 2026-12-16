@@ -1,6 +1,6 @@
 'use strict';
 const { SlashCommandBuilder, MessageFlags, ComponentType: C } = require('discord.js');
-const { ID, access, parseApplication } = require('./application');
+const { ID, access, parseApplication, applicationRoles, MAX_APPLICATION_ROLES } = require('./application');
 const { Notice, destinations, labels, loadAnswerChannel, loadDestination, replyProgress } = require('./delivery');
 const { busy } = require('./queue');
 const { randomBytes } = require('node:crypto');
@@ -9,7 +9,7 @@ const command = new SlashCommandBuilder().setName('盾构').setDescription('打�
 const channels = ids => ids.map(id => '<#' + id + '>').join('、');
 const time = job => '<t:' + Math.floor(job.created / 1000) + ':R>';
 const privateReply = content => ({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
-const admin = new Set(['settings', 'auto', 'source', 'review', 'channels', 'role', 'rights', 'trust', 'untrust', 'reviewers', 'test', 'check', 'probe', 'address', 'saveaddress']);
+const admin = new Set(['settings', 'auto', 'source', 'review', 'channels', 'role', 'roles', 'rights', 'trust', 'untrust', 'reviewers', 'test', 'check', 'probe', 'address', 'saveaddress']);
 
 function channelIdFrom(value, guildId) {
   const input = value.trim();
@@ -99,17 +99,26 @@ function createPanel({ guild, owner, store, queue, search }) {
         }
         const channel = await loadDestination(guild, config.source, await resolveActor());
         const app = parseApplication(await channel.messages.fetch({message:parsed[3], force:true}), config, guild);
-        notice = app ? '识别成功 · ' + app.applicationId + ' · <@' + app.userId + '> · ' + app.decision + '。未启动采集。' :
+        notice = app ? '识别成功 · ' + app.applicationId + ' · <@' + app.userId + '> · <@&' + app.roleId + '> · ' + app.decision + '。未启动采集。' :
           '未匹配，请核对消息来源、申请身份组、状态和消息内容权限。';
         view = 'settings';
       }
-      if (['source','review','channels','role','saveaddress'].includes(action)) {
+      // Persisted sessions can still have the previous single-select menu.
+      if (action === 'role') {
+        notice = '申请身份组已改为多选。旧选择未保存，请在新菜单中确认要监听的全部身份组。';
+        view = 'settings';
+      }
+      if (['source','review','channels','roles','saveaddress'].includes(action)) {
         if (jobs.some(busy)) throw new Notice('请等正在采集和排队的任务结束后再修改范围。');
-        if (!value && action !== 'saveaddress') throw new Notice('请选择本服务器的频道或身份组。');
+        if (!value && action !== 'saveaddress' && action !== 'roles') throw new Notice('请选择本服务器的频道或身份组。');
         const delta = {};
-        if (action === 'role') {
-          if (!guild.roles.cache.has(value)) throw new Notice('请选择本服务器的频道或身份组。');
-          delta.role = value;
+        if (action === 'roles') {
+          if (!Array.isArray(i.values) || values.length > MAX_APPLICATION_ROLES ||
+              values.some(id => id === guild.id || !guild.roles.cache.has(id))) {
+            throw new Notice('请选择本服的申请身份组，不能选择全员。');
+          }
+          delta.applicationRoleIds = [...new Set(values)];
+          delta.role = '';
         } else if (action === 'channels') {
           const actor = await resolveActor();
           for (const id of values) await loadAnswerChannel(guild, id, actor);
@@ -166,18 +175,24 @@ function createPanel({ guild, owner, store, queue, search }) {
       }
 
       switch (view) {
-        case 'settings':
+        case 'settings': {
+          const { ids, unresolved } = applicationRoles(config, guild);
           title = '监听与投递';
           text = '申请区 <#' + config.source + '> · 审核区 <#' + config.review + '>\n答疑区 ' + channels(config.channels) +
-            '\n申请身份组 ' + (config.role ? '<@&' + config.role + '>' : config.roleName) + '\n来源 <@' + config.parliament + '> · 自动采集' + (config.auto ? '已开启' : '已关闭');
+            '\n申请身份组 ' + (ids.map(id => '<@&' + id + '>').join('、') || '暂无匹配') +
+            (unresolved.length ? '\n以下身份组未找到或存在重名，请手动选择 ' + unresolved.join('、') : '') +
+            '\n来源 <@' + config.parliament + '> · 自动采集' + (config.auto ? '已开启' : '已关闭');
           rows = [
             picker(C.ChannelSelect, 'source', '选择申请区（文字频道或子区）', {channel_types:destinations}),
             picker(C.ChannelSelect, 'review', '选择私密审核区（频道或子区）', {channel_types:destinations}),
             picker(C.ChannelSelect, 'channels', '替换答疑区，可多选', {max_values:10, channel_types:[0,5,15]}),
-            picker(C.RoleSelect, 'role', '指定申请身份组'),
+            picker(C.RoleSelect, 'roles', '替换申请身份组，可多选，清空恢复默认', {
+              min_values:0, max_values:MAX_APPLICATION_ROLES, default_values:ids.map(id=>({id,type:'role'})),
+            }),
             row(button('auto', config.auto ? '暂停自动采集' : '开启自动采集'), button('address','填写频道 ID'), button('test','测试识别'), button('rights','权限管理'), back),
           ];
           break;
+        }
         case 'rights':
           title = '仅限盾构的权限';
           text = '所有者 <@' + owner + '>\n信任对象 ' + (config.trusted.map(id => '<@' + id + '>').join(' ') || '无') +
@@ -212,7 +227,7 @@ function createPanel({ guild, owner, store, queue, search }) {
           title = '申请 ' + job.applicationId;
           const shards = job.scopes[job.index]?.shards;
           const shardText = shards?.length ? ' · 时间分段 ' + shards.filter(s => s.done).length + '/' + shards.length : '';
-          text = '<@' + job.userId + '> · ' + job.decision + '\n' + labels[job.state] + ' · 已保存 ' + job.count + ' 条 · ' +
+          text = '<@' + job.userId + '> · ' + (job.roleId ? '<@&' + job.roleId + '> · ' : '') + job.decision + '\n' + labels[job.state] + ' · 已保存 ' + job.count + ' 条 · ' +
             job.index + '/' + job.scopes.length + ' 个频道已查完' + shardText + replyProgress(job) + '\n' + (job.notice || '');
           if (job.posts[0]) text += '\n[查看审核消息](https://discord.com/channels/' + guild.id + '/' +
             (job.postChannelId || (job.source === job.review && job.messageId) || job.review) + '/' + job.posts[0] + ')';

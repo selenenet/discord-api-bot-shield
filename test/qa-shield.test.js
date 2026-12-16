@@ -7,9 +7,9 @@ const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { MessageFlags, ChannelType, GatewayIntentBits } = require('discord.js');
 const { setup, command } = require('../src/qa');
-const { initialConfig, parseApplication } = require('../src/qa/application');
+const { initialConfig, parseApplication, applicationRoles, access } = require('../src/qa/application');
 const { createPanel } = require('../src/qa/panel');
-const { createDelivery, splitReports } = require('../src/qa/delivery');
+const { createDelivery, splitReports, summary } = require('../src/qa/delivery');
 const { createQueue } = require('../src/qa/queue');
 const { openStore } = require('../src/qa/store');
 const { createSearch } = require('../src/qa/search');
@@ -66,6 +66,91 @@ test('opt in, single command and structured application parsing', () => {
   assert.equal(parseApplication(duplicate,defaults,guild),undefined);
   assert.equal(parseApplication(card(),{...defaults,role:owner},guild),undefined);
 });
+const volunteer='100000000000000009', unrelated='100000000000000010';
+function roleGuild() {
+  return {...guild,roles:{cache:new Map([...guild.roles.cache,
+    [volunteer,{name:'答疑志愿者'}],[unrelated,{name:'答疑志愿者（实习）'}],[gid,{name:'@everyone'}],
+  ])}};
+}
+function volunteerCard(status) {
+  const message=card(status);
+  message.id='1111111111111111112';
+  message.embeds[0].title='身份组申请：答疑志愿者';
+  message.embeds[0].fields.find(f=>f.name==='申请身份组').value='<@&'+volunteer+'>';
+  message.embeds[0].footer.text='申请编号 volunteer-002';
+  return message;
+}
+
+test('both applications enqueue for the same person, deduplicate votes and update separately',async t=>{
+  const store=memory(t), g=roleGuild();
+  const queue=createQueue({store,guild:g,owner,search:{page:async()=>({messages:[]})},delivery:output});
+  const receive=m=>queue.accept(parseApplication(m,store.config,g));
+  const ai=await receive(card());
+  const helper=await receive(volunteerCard());
+  await receive(volunteerCard());
+  await queue.idle();
+  assert.equal(store.jobs.length,2);
+  assert.equal(helper.roleId,volunteer);
+  assert.ok(summary(g,helper).includes('<@&'+volunteer+'>'));
+  await receive(volunteerCard('已通过'));
+  assert.equal(helper.decision,'已通过');
+  assert.equal(ai.decision,'待审核');
+  assert.equal(access(store.config,owner,{user:{id:userId},member:{roles:[role,volunteer]}}),0);
+});
+
+test('legacy role ID remains pinned, volunteers match only by exact unique name or explicit ID',()=>{
+  const g=roleGuild();
+  const switched={...defaults,role:volunteer};
+  assert.equal(parseApplication(card(),switched,g).roleId,role);
+  assert.equal(parseApplication(volunteerCard(),switched,g).roleId,volunteer);
+  const config={...defaults,role:unrelated};
+  assert.deepEqual(applicationRoles(config,g).ids,[unrelated,volunteer]);
+  assert.equal(parseApplication(card(),config,g),undefined);
+  assert.equal(parseApplication(volunteerCard(),config,g).roleId,volunteer);
+  const wrong=volunteerCard();
+  wrong.embeds[0].fields.find(f=>f.name==='申请身份组').value='<@&'+unrelated+'>';
+  assert.equal(parseApplication(wrong,defaults,g),undefined);
+  g.roles.cache.get(unrelated).name='答疑志愿者';
+  assert.equal(parseApplication(volunteerCard(),defaults,g),undefined);
+  assert.deepEqual(applicationRoles(defaults,g).unresolved,['答疑志愿者']);
+  assert.equal(parseApplication(volunteerCard(),{...defaults,applicationRoleIds:[volunteer]},g).roleId,volunteer);
+});
+
+test('owner can edit the application allowlist, restore both defaults and keep reviewer access separate',async t=>{
+  const store=memory(t),g=roleGuild();
+  store.configure({role,auto:false,reviewers:[unrelated]});
+  const panel=createPanel({store,guild:g,owner,queue:{},search:{}});
+  async function click(action,values) {
+    let response;
+    const send=async p=>{response=p;};
+    await panel.handle({guildId:gid,user:{id:owner},commandName:'盾构',isChatInputCommand:()=>!action,
+      customId:action && 'qa:'+owner+':'+store.session(owner)+':'+action,
+      values,reply:send,editReply:send,deferUpdate:async()=>{}});
+    return response;
+  }
+  await click();
+  const settings=await click('settings');
+  const picker=settings.components[0].components[4].components[0];
+  assert.deepEqual(picker.default_values.map(r=>r.id),[role,volunteer]);
+  assert.equal(picker.min_values,0);
+  assert.ok(picker.max_values>=2);
+  assert.match(JSON.stringify(await click('role',[volunteer])),/旧选择未保存/);
+  assert.deepEqual(applicationRoles(store.config,g).ids,[role,volunteer]);
+  const action=picker.custom_id.split(':').pop();
+  await click(action,[role,volunteer]);
+  assert.deepEqual(store.config.applicationRoleIds,[role,volunteer]);
+  await click(action,[role]);
+  assert.equal(parseApplication(volunteerCard(),store.config,g),undefined);
+  for (const ids of [[gid],[role,owner],Array(11).fill(role)]) {
+    assert.match((await click(action,ids)).content,/请选择本服/);
+    assert.deepEqual(store.config.applicationRoleIds,[role]);
+  }
+  await click(action,[]);
+  assert.deepEqual(applicationRoles(store.config,g).ids,[role,volunteer]);
+  assert.deepEqual(store.config.reviewers,[unrelated]);
+  assert.equal(store.config.auto,false);
+});
+
 test('pending message -> one thread, short pages, plaintext cache, report and incremental refresh', async t => {
   const store = memory(t);
   const edits = [], sent = [], starts = [], calls = [];
