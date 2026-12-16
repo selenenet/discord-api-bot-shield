@@ -229,8 +229,9 @@ function createPanel({ guild, owner, store, queue, search }) {
           const shardText = shards?.length ? ' · 时间分段 ' + shards.filter(s => s.done).length + '/' + shards.length : '';
           text = '<@' + job.userId + '> · ' + (job.roleId ? '<@&' + job.roleId + '> · ' : '') + job.decision + '\n' + labels[job.state] + ' · 已保存 ' + job.count + ' 条 · ' +
             job.index + '/' + job.scopes.length + ' 个频道已查完' + shardText + replyProgress(job) + '\n' + (job.notice || '');
-          if (job.posts[0]) text += '\n[查看审核消息](https://discord.com/channels/' + guild.id + '/' +
-            (job.postChannelId || (job.source === job.review && job.messageId) || job.review) + '/' + job.posts[0] + ')';
+          const post = job.reportId || job.posts[0];
+          if (post) text += '\n[查看审核消息](https://discord.com/channels/' + guild.id + '/' +
+            (job.postChannelId || (job.source === job.review && job.messageId) || job.review) + '/' + post + ')';
           const actions = [button('detail:' + job.id,'刷新')];
           if (!busy(job) && (!job.messageId || job.decision === '待审核')) actions.push(button('resume:' + job.id,job.state === 'done' ? '增量更新' : '断点续采',1));
           if (busy(job) && rank >= 2) actions.push(button('cancel:' + job.id,'取消任务',4));

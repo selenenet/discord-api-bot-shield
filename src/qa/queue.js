@@ -290,6 +290,12 @@ function createQueue({ store, search, delivery, guild, owner }) {
       store.clearReplies(job);
       job.refreshReplies = true;
       job.index = 0;
+      // Start a new report generation only on an explicit incremental run.
+      // Older jobs used the progress post itself as the completed report.
+      job.previousReportId = job.reportId || job.posts[0];
+      job.posts = job.reportId ? job.posts.slice(0, 1) : [];
+      delete job.reportId;
+      delete job.retired;
     }
     job.state = 'queued';
     job.actorId = actorId;

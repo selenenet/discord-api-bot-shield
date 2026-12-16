@@ -220,8 +220,8 @@ test('pending message -> one thread, short pages, plaintext cache, report and in
   const everyone = {};
   const permissionsFor = member => ({ has:()=>member !== everyone && member?.user?.id !== userId });
   const thread = { id:messageId,parentId:defaults.review,isThread:()=>true,
-    send:async payload => {sent.push(payload); return {id:'1234'};},
-    messages:{edit:async (id,payload)=>edits.push(payload)} };
+    send:async payload => {sent.push(payload); return {id:String(sent.length)};},
+    messages:{edit:async (id,payload)=>edits.push({id,...payload})} };
   const review = { id:defaults.review, guildId:gid, type:ChannelType.GuildText, permissionsFor,
     messages:{fetch:async () => ({ ...card(), hasThread:!!starts.length, startThread:async options=>{starts.push(options);return thread;} })} };
   const g = {...guild,roles:{...guild.roles,everyone},channels:{fetch:async id=>{
@@ -248,8 +248,15 @@ test('pending message -> one thread, short pages, plaintext cache, report and in
   assert.equal(calls[1].max_id,'120000000000000002');
   assert.equal(calls[3].channel_id,defaults.channels[1]);
   assert.equal(starts.length,1);
-  assert.equal(sent.length,1);
-  const html = edits.at(-1).files[0].attachment.toString();
+  assert.equal(sent.length,2);
+  assert.equal(edits.length,0);
+  assert.match(sent[0].content,/完成后将另发报告/);
+  assert.equal(sent[0].files,undefined);
+  assert.equal(job.posts[0],'1');
+  assert.equal(job.reportId,'2');
+  assert.match(sent[1].content,/采集完成 · 2 条/);
+  assert.deepEqual(sent[1].allowedMentions.parse,[]);
+  const html = sent[1].files[0].attachment.toString();
   assert.match(html,/abcd1234ef56/);
   assert.match(html,/test 120000000000000001/);
   assert.doesNotMatch(html,/secret/);
@@ -258,8 +265,16 @@ test('pending message -> one thread, short pages, plaintext cache, report and in
   assert.equal(job.count,3);
   assert.equal(calls[4].min_id,'120000000000000002');
   assert.equal(starts.length,1);
-  assert.equal(sent.length,1);
+  assert.equal(sent.length,3);
+  assert.equal(job.reportId,'3');
+  assert.match(sent[2].content,/采集完成 · 3 条/);
+  assert.match(sent[2].files[0].attachment.toString(),/test 120000000000000003/);
+  assert.equal(new Set(sent.map(m=>m.nonce)).size,3);
+  assert.ok(sent.every(m=>m.enforceNonce));
+  assert.ok(edits.every(m=>m.id==='1' && !m.files));
   await queue.accept({...app,decision:'已通过'});
+  assert.equal(edits.at(-1).id,'3');
+  assert.equal(sent.length,3);
   assert.match(edits.at(-1).content,/已通过/);
   assert.deepEqual(edits.at(-1).allowedMentions.parse,[]);
 });
@@ -378,24 +393,25 @@ test('five thousand answers can share one HTML report, larger ones split by rend
   assert.ok(more.length>1 && more.every(b=>b.length<=20*1024*1024));
 });
 
-test('an upload size rejection retries once with smaller files and reuses the review post',async t=>{
+test('a size rejection splits new posts and retries reuse only this run’s report IDs',async t=>{
   const store=memory(t);
   const everyone={}, files=[], edited=[];
   const channel={id:defaults.review,guildId:gid,type:ChannelType.GuildText,
     permissionsFor:m=>({has:()=>m!==everyone && m?.user?.id!==userId}),
-    send:async p=>{files.push(p.files[0].attachment.length);return {id:'next'};},
-    messages:{edit:async (id,p)=>{
-      edited.push(id);
+    send:async p=>{
       if (p.files[0].attachment.length>8*1024*1024) throw Object.assign(new Error(),{status:413});
       files.push(p.files[0].attachment.length);
-    }}};
+      return {id:files.length===1?'next':'report'};
+    },
+    messages:{edit:async id=>edited.push(id)}};
   const g={...guild,roles:{...guild.roles,everyone},channels:{fetch:async id=>({...channel,id})}};
   const job={id:'demo',review:channel.id,userId,applicationId:'demo',scopes:[],posts:['original']};
   const delivery=createDelivery(g,{...store,records:()=>Array.from({length:1000},(_,i)=>({
     id:String(1500000000000000000n+BigInt(i)),channelId:defaults.channels[0],content:'答'.repeat(3000),
   }))});
   await delivery.publish(job,new AbortController().signal);
-  assert.deepEqual(edited,['original','original']);
+  assert.deepEqual(edited,[]);
+  assert.equal(job.reportId,'report');
   assert.equal(files.length,2);
   assert.ok(files.every(n=>n<=8*1024*1024));
   assert.equal(job.reportLimit,8*1024*1024);
@@ -404,29 +420,26 @@ test('an upload size rejection retries once with smaller files and reuses the re
   const updates=[];
   channel.messages.edit=async id=>{updates.push(id);throw Object.assign(new Error(),{status:500});};
   await assert.rejects(delivery.publish(job,new AbortController().signal),{status:500});
-  assert.deepEqual(updates,['original']);
+  assert.deepEqual(updates,['report']);
   updates.length=0;
   channel.messages.edit=async (id,p)=>updates.push([id,p.attachments,p.files.length]);
   await delivery.publish(job,new AbortController().signal);
-  assert.deepEqual(updates,[['original',[],1],['next',[],0]]);
+  assert.deepEqual(updates,[['report',[],1],['next',[],0]]);
   assert.deepEqual(job.posts,['original','next']);
   job.reportLimit=8*1024*1024;
   await delivery.publish(job,new AbortController().signal);
-  assert.deepEqual(updates.slice(-2),[['next',[],1],['original',[],1]]);
+  assert.deepEqual(updates.slice(-2),[['next',[],1],['report',[],1]]);
   assert.deepEqual(job.retired,[]);
 });
 
-test('Tier 3 tries a larger progress edit, then caps all new messages and retries on a size rejection', async t=>{
+test('Tier 3 caps every new post at 24 MiB, sends the completion last and leaves progress untouched', async t=>{
   const store=memory(t);
   const everyone={}, sends=[], edits=[];
   const MiB=1024*1024;
   const channel={id:defaults.review,guildId:gid,type:ChannelType.GuildText,
     permissionsFor:m=>({has:()=>m!==everyone && m?.user?.id!==userId}),
-    send:async p=>{sends.push(p.files[0].attachment.length);return {id:'continuation'};},
-    messages:{edit:async (id,p)=>{
-      edits.push(p.files[0].attachment.length);
-      if (edits.length===1) throw Object.assign(new Error(),{code:40005});
-    }}};
+    send:async p=>{sends.push(p);return {id:String(sends.length)};},
+    messages:{edit:async id=>edits.push(id)}};
   const g={...guild,premiumTier:3,roles:{...guild.roles,everyone},channels:{fetch:async id=>({...channel,id})}};
   const job={id:'demo',review:channel.id,userId,applicationId:'demo',scopes:[],posts:['first']};
   const content='答'.repeat(3800);
@@ -434,10 +447,65 @@ test('Tier 3 tries a larger progress edit, then caps all new messages and retrie
     id:String(1500000000000000000n+BigInt(i)),channelId:defaults.channels[0],content,
   }))});
   await delivery.publish(job,new AbortController().signal);
-  assert.ok(edits[0]>25*MiB && edits[0]<=40*MiB);
-  assert.equal(edits.length,2);
-  assert.equal(job.reportLimit,24*MiB);
-  assert.ok(edits[1]<=24*MiB && sends.length>0 && sends.every(n=>n<=24*MiB));
+  assert.deepEqual(edits,[]);
+  assert.equal(sends.length,2);
+  assert.ok(sends.every(p=>p.files[0].attachment.length<=24*MiB));
+  assert.match(sends[0].content,/第 2\/2 份/);
+  assert.match(sends[1].content,/采集完成.*第 1\/2 份/);
+  assert.equal(job.reportId,'2');
+});
+
+test('interrupted multipart send resumes the same report and does not post completion early',async t=>{
+  const store=memory(t), everyone={}, sends=[], edits=[];
+  const channel={id:defaults.review,guildId:gid,type:ChannelType.GuildText,
+    permissionsFor:m=>({has:()=>m!==everyone && m?.user?.id!==userId}),
+    send:async p=>{
+      sends.push(p);
+      if (sends.length===2) throw Object.assign(new Error(),{status:500});
+      return {id:String(sends.length)};
+    },
+    messages:{edit:async (id,p)=>edits.push({id,p})}};
+  const g={...guild,roles:{...guild.roles,everyone},channels:{fetch:async id=>({...channel,id})}};
+  const records=Array.from({length:1000},(_,i)=>({
+    id:String(1500000000000000000n+BigInt(i)),channelId:defaults.channels[0],content:'答'.repeat(3000),
+  }));
+  const job={id:'test',review:channel.id,userId,applicationId:'test',scopes:[],posts:['progress'],state:'running'};
+  const delivery=createDelivery(g,store);
+  const signal=new AbortController().signal;
+  job.reportLimit=8*1024*1024;
+  await assert.rejects(delivery.publish(job,signal,null,records),{status:500});
+  assert.equal(job.reportId,undefined);
+  assert.deepEqual(job.posts,['progress','1']);
+  assert.doesNotMatch(sends[0].content,/采集完成/);
+  const restored=structuredClone(job);
+  await delivery.publish(restored,signal,{},records);
+  assert.deepEqual(edits.map(e=>e.id),['1']);
+  assert.equal(restored.reportId,'3');
+  assert.equal(sends[1].nonce,sends[2].nonce);
+  assert.match(sends[2].content,/采集完成/);
+});
+
+test('refreshing a legacy combined progress and report post never edits the old files',async t=>{
+  const store=memory(t), everyone={}, sends=[], edits=[];
+  const channel={id:defaults.review,guildId:gid,type:ChannelType.GuildText,
+    permissionsFor:m=>({has:()=>m!==everyone && m?.user?.id!==userId}),
+    send:async p=>{sends.push(p);return {id:String(sends.length)};},
+    messages:{edit:async id=>edits.push(id)}};
+  const g={...guild,roles:{...guild.roles,everyone},channels:{fetch:async id=>({...channel,id})}};
+  const job={id:'legacy',review:defaults.review,source:defaults.source,userId,applicationId:'legacy',
+    decision:'手动采集',scopes:defaults.channels.map(channelId=>({channelId})),count:0,
+    posts:['old-report','old-part'],retired:[1],state:'done'};
+  store.jobs.push(job);
+  store.save(job);
+  const queue=createQueue({store,guild:g,owner,delivery:createDelivery(g,store),search:{page:async()=>({messages:[]})}});
+  queue.resume(job,owner);
+  await queue.idle();
+  assert.equal(job.state,'done');
+  assert.deepEqual(edits,[]);
+  assert.equal(sends.length,2);
+  assert.equal(job.reportId,'2');
+  assert.deepEqual(job.posts,['1']);
+  assert.equal(job.retired,undefined);
 });
 
 test('only confirmed Discord attachment paths are cached, with the original filename positions',t=>{
@@ -698,7 +766,7 @@ test('direct mixed and private-only pages advance without storing private messag
   assert.equal(job.count,2);
 });
 
-test('manual refresh replaces a deleted report once, never on ordinary updates or forbidden edits', async t => {
+test('manual refresh recovers missing progress, never on ordinary updates or forbidden edits', async t => {
   const store=memory(t);
   const everyone={};
   const sent=[], edits=[];
@@ -718,17 +786,20 @@ test('manual refresh replaces a deleted report once, never on ordinary updates o
   queue.resume(job,owner);
   await queue.idle();
   assert.equal(job.state,'failed');
-  assert.equal(sent.length,1);
+  assert.equal(sent.length,2);
   error=Object.assign(new Error(),{status:404,code:10008});
   const send=channel.send;
   channel.send=async payload=>{error=null;return send(payload);};
   queue.resume(job,owner);
   await queue.idle();
   assert.equal(job.state,'done');
-  assert.equal(sent.length,2);
-  assert.notEqual(sent[0].nonce,sent[1].nonce);
-  assert.equal(job.posts[0],'2');
-  assert.equal(edits.at(-1),'2');
+  assert.equal(sent.length,4);
+  assert.equal(new Set(sent.map(m=>m.nonce)).size,4);
+  assert.equal(job.posts[0],'3');
+  assert.equal(job.reportId,'4');
+  assert.equal(sent[2].files,undefined);
+  assert.ok(sent[3].files.length);
+  assert.deepEqual(edits,[]);
 });
 
 test('delayed channel validation cannot overwrite settings after session replacement or job admission',async t=>{
@@ -813,7 +884,7 @@ test('sub-thread source and private sub-thread review validate membership, skip 
         throw Object.assign(new Error('Unknown Member'), { status: 404, code: 10007 });
       },
     },
-    send: async payload => { archived = false; sent.push(payload); return { id: '5555' }; },
+    send: async payload => { archived = false; sent.push(payload); return { id: sent.length===1?'4444':'5555' }; },
     messages: { edit: async (id, payload) => { assert.equal(archived, false); edits.push(payload); } },
   };
   const parentText = { id: parentTextId, guildId: gid, type: ChannelType.GuildText, permissionsFor: publicPerms };
@@ -850,8 +921,9 @@ test('sub-thread source and private sub-thread review validate membership, skip 
   await queue.idle();
   assert.equal(job.state, 'done');
   assert.equal(job.postChannelId, reviewThreadId);
-  assert.equal(sent.length, 1);
-  assert.ok(edits.length >= 1);
+  assert.equal(sent.length, 2);
+  assert.equal(job.reportId,'5555');
+  assert.equal(edits.length,0);
 
   // Re-archive thread and verify decision update unarchives before editing.
   archived = true;

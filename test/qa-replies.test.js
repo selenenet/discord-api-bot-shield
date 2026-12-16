@@ -23,8 +23,12 @@ function fixture(t) {
   const permissionsFor=m=>({has:()=>m!==everyone && m?.user?.id!==user});
   const guild={id:gid,roles:{everyone},members:{me:bot,fetch:async ({user})=>({user:{id:user}})},
     channels:{fetch:async id=>({guildId:gid,id,type:id===thread?ChannelType.PublicThread:ChannelType.GuildText,
-      parentId:id===thread?parent:null,permissionsFor,send:async()=>({id:'post'}),
-      messages:{edit:async (_,p)=>{if(p.files)sent.push(p.files[0].attachment.toString());}}})}};
+      parentId:id===thread?parent:null,permissionsFor,send:async p=>{
+        if (!p.files) return {id:'progress'};
+        sent.push(p.files[0].attachment.toString());
+        return {id:'report-'+sent.length};
+      },
+      messages:{edit:async (_,p)=>assert.equal(p.files,undefined)}})}};
   const delivery=createDelivery(guild,store);
   const queueFor=search=>createQueue({store,guild,owner,delivery,search});
   return {store,guild,delivery,sent,queueFor};

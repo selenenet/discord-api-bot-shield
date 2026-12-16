@@ -104,14 +104,13 @@ async function resolveChannels(guild, job, actor) {
 const MiB = 1024 * 1024;
 const REPORT_LIMIT = 20 * MiB;
 const CREATE_LIMIT = 24 * MiB; // Leave room for the multipart body in the 25 MiB request.
-const BOOSTED_EDIT_LIMIT = 40 * MiB;
 const FALLBACK_LIMIT = 8 * MiB;
 function splitReports(data, limit = REPORT_LIMIT) {
   const parts = [];
-  const currentLimit = () => parts.length ? Math.min(limit, CREATE_LIMIT) : limit;
+  limit = Math.min(limit, CREATE_LIMIT);
   function append(messages) {
     const html = Buffer.from(renderReport({...data, messages}));
-    if (html.length <= currentLimit()) {
+    if (html.length <= limit) {
       parts.push(html);
       return;
     }
@@ -125,7 +124,7 @@ function splitReports(data, limit = REPORT_LIMIT) {
   let start = 0, budget = 0;
   for (const [i, message] of data.messages.entries()) {
     const bytes = 1024 + Buffer.byteLength(JSON.stringify(message) || '');
-    if (i > start && budget + bytes > Math.max(REPORT_LIMIT,currentLimit())) {
+    if (i > start && budget + bytes > Math.max(REPORT_LIMIT,limit)) {
       append(data.messages.slice(start, i));
       start = i;
       budget = 0;
@@ -161,6 +160,13 @@ function summary(guild, job) {
     (job.state === 'done' ? ' · 供人工审核' : ' · 暂非完整结果') +
     replyProgress(job) +
     (job.notice ? '\n' + job.notice : '');
+}
+
+function progressSummary(guild, job) {
+  const text = summary(guild, job);
+  return job.state === 'running'
+    ? text + '\n进度截至 <t:' + Math.floor(Date.now()/1000) + ':T> · 完成后将另发报告'
+    : text;
 }
 
 function createDelivery(guild, store) {
@@ -221,7 +227,9 @@ function createDelivery(guild, store) {
 
   async function write(job, target, index, content, files, recoverSignal) {
     const payload = { content, allowedMentions: noMentions, ...(files ? { files, attachments: [] } : {}) };
-    const previous = job.posts[index];
+    // Slot 0 stays the progress post. The completed first volume has its
+    // own ID so a retry can reuse it without replacing the progress post.
+    const previous = index === 'report' ? job.reportId : job.posts[index];
     if (previous) {
       if (target.isThread?.() && target.archived && target.setArchived) await target.setArchived(false);
       try {
@@ -234,31 +242,33 @@ function createDelivery(guild, store) {
         recoverSignal.throwIfAborted();
       }
     }
-    const key = job.id + ':' + index + (previous ? ':' + previous : '');
+    const key = job.id + ':' + index + (job.previousReportId ? ':after:' + job.previousReportId : '') +
+      (previous ? ':' + previous : '');
     const nonce = createHash('sha256').update(key).digest('hex').slice(0, 24);
     const post = await target.send({ ...payload, nonce, enforceNonce: true });
     job.postChannelId = target.id;
-    job.posts[index] = post.id;
+    if (index === 'report') job.reportId = post.id;
+    else job.posts[index] = post.id;
     store.save(job);
   }
   async function update(job) {
-    if (!job.posts[0]) return;
-    await write(job, await destination(job), 0, summary(guild, job));
+    const report = job.state === 'done' && job.reportId;
+    if (!report && !job.posts[0]) return;
+    await write(job, await destination(job), report ? 'report' : 0, progressSummary(guild, job));
   }
   async function upload(job, signal, actor, limit, messages) {
     const target = await destination(job, actor, true);
     signal.throwIfAborted();
     const reports = splitReports({ guildId: guild.id, userId: job.userId,
       applicationId: job.applicationId, messages }, limit);
-    // One bounded file per upload. Only mark the first post complete after
-    // all continuations succeeded, and reuse their IDs on retry.
+    // Send the completion message last, after all other volumes succeeded.
     for (let step = 1; step <= reports.length; step++) {
       const i = step % reports.length;
       signal.throwIfAborted();
       const files = [{ name:'qa-' + job.applicationId + '-' + (i + 1) + '.html', attachment:reports[i] }];
       const content = i ? '答疑记录 · ' + job.applicationId : summary(guild, { ...job, state: 'done' });
       const part = reports.length > 1 ? ' · 第 ' + (i + 1) + '/' + reports.length + ' 份' : '';
-      await write(job, target, i, content + part, files, actor && i ? signal : undefined);
+      await write(job, target, i || 'report', content + part, files, actor ? signal : undefined);
       if (job.retired?.includes(i)) {
         job.retired = job.retired.filter(index => index !== i);
         store.save(job);
@@ -283,9 +293,7 @@ function createDelivery(guild, store) {
     }
   }
   async function publish(job, signal, actor, messages = store.records(job)) {
-    const limits = guild.premiumTier === GuildPremiumTier.Tier3
-      ? [...(job.posts[0] ? [BOOSTED_EDIT_LIMIT] : []), CREATE_LIMIT, FALLBACK_LIMIT]
-      : [REPORT_LIMIT, FALLBACK_LIMIT];
+    const limits = [guild.premiumTier === GuildPremiumTier.Tier3 ? CREATE_LIMIT : REPORT_LIMIT, FALLBACK_LIMIT];
     for (const [index,limit] of limits.entries()) {
       if (job.reportLimit && limit > job.reportLimit) continue;
       try {
@@ -301,7 +309,7 @@ function createDelivery(guild, store) {
   async function begin(job, actor, signal) {
     const target = await destination(job, actor, true);
     signal.throwIfAborted();
-    await write(job, target, 0, summary(guild, job), undefined, actor ? signal : undefined);
+    await write(job, target, 0, progressSummary(guild, job), undefined, actor ? signal : undefined);
   }
   return { begin, publish, update, canReadReplies };
 }
