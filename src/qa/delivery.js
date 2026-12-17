@@ -87,11 +87,7 @@ async function loadAnswerChannel(guild, id, actor) {
 async function resolveChannels(guild, job, actor) {
   const target = await loadDestination(guild, job.review, actor, true);
   const applicant = await guild.members.fetch({user:job.userId, force:true});
-  const visible = target.type === ChannelType.PrivateThread ? await privateAccess(target, applicant)
-    : target.permissionsFor(applicant)?.has('ViewChannel') !== false;
-  if (applicant.user.bot || visible) {
-    throw new Notice('请选择普通成员，并确保申请人不可查看审核区。');
-  }
+  if (applicant.user.bot) throw new Notice('请选择本服的普通成员，不能采集 Bot。');
   if (!target.isThread?.() && job.messageId && job.review === job.source) {
     requireAccess(target, guild.members.me, ['CreatePublicThreads', 'SendMessagesInThreads']);
   }

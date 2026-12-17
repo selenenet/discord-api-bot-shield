@@ -705,13 +705,40 @@ test('a closed application found when revalidating never starts a thread or sear
   assert.throws(()=>queue.resume(job,owner),/已结束/);
 });
 
-test('review room access via a member override blocks delivery even when everyone is denied',async t=>{
+test('an applicant with review access can receive their own volunteer report automatically and manually',async t=>{
   const store=memory(t);
-  const everyone={};
-  const target={id:defaults.review,type:0,guildId:gid,permissionsFor:m=>({has:()=>m!==everyone})};
-  const g={...guild,roles:{...guild.roles,everyone},channels:{fetch:async()=>target}};
-  await assert.rejects(createDelivery(g,store).begin({...app,review:defaults.review,scopes:[]},null,
-    new AbortController().signal),/申请人不可查看/);
+  const everyone={}, sent=[], message=volunteerCard();
+  const permissionsFor=m=>({has:()=>m!==everyone});
+  const destination=id=>({id,guildId:gid,type:ChannelType.GuildText,permissionsFor,
+    send:async payload=>{sent.push({id,payload});return {id:String(sent.length)};},
+    messages:{fetch:async()=>message,edit:async()=>{}}});
+  message.hasThread=true;
+  const thread={...destination(message.id),isThread:()=>true,parentId:defaults.review};
+  const g=roleGuild();
+  g.roles.everyone=everyone;
+  g.channels={fetch:async id=>id===thread.id?thread:destination(id)};
+  const queue=createQueue({store,guild:g,owner:userId,delivery:createDelivery(g,store),
+    search:{page:async()=>({messages:[]})}});
+  const auto=await queue.accept(parseApplication(message,store.config,g));
+  await queue.idle();
+  assert.equal(auto.state,'done');
+  const manual=queue.manual(userId,userId);
+  await queue.idle();
+  assert.equal(manual.state,'done');
+  assert.deepEqual(sent.map(m=>m.id),[thread.id,thread.id,defaults.review,defaults.review]);
+  assert.deepEqual(sent.filter(m=>m.payload.files).map(m=>m.id),[thread.id,defaults.review]);
+});
+
+test('a restricted review room still rejects bot accounts and missing guild members',async t=>{
+  const store=memory(t), everyone={};
+  const target={id:defaults.review,type:ChannelType.GuildText,guildId:gid,permissionsFor:m=>({has:()=>m!==everyone})};
+  const g={...guild,roles:{...guild.roles,everyone},channels:{fetch:async()=>target},
+    members:{fetch:async()=>({user:{id:userId,bot:true}})}};
+  const begin=()=>createDelivery(g,store).begin({...app,review:defaults.review,scopes:[]},null,
+    new AbortController().signal);
+  await assert.rejects(begin(),/不能采集 Bot/);
+  g.members.fetch=async()=>{throw Object.assign(new Error('Unknown Member'),{code:10007});};
+  await assert.rejects(begin(),{code:10007});
 });
 
 test('an empty proxy page is checked against the primary index before completing', async t=>{
@@ -944,7 +971,7 @@ test('sub-thread source and private sub-thread review validate membership, skip 
   const everyone = {};
   const publicPerms = () => ({ has: perm => perm !== 'ManageThreads' });
   const sent = [], edits = [];
-  let archived = true, applicantInReview = false;
+  let archived = true, actorInReview = false;
   const sourceThread = {
     id: sourceThreadId, parentId: parentTextId, guildId: gid, type: ChannelType.PublicThread,
     isThread: () => true, permissionsFor: publicPerms,
@@ -956,7 +983,7 @@ test('sub-thread source and private sub-thread review validate membership, skip 
     setArchived: async next => { archived = next; },
     members: {
       fetch: async ({ member }) => {
-        if (member === botId || member === owner || (member === userId && applicantInReview)) return { id: member };
+        if (member === botId || member === userId || (member === owner && actorInReview)) return { id: member };
         throw Object.assign(new Error('Unknown Member'), { status: 404, code: 10007 });
       },
     },
@@ -984,15 +1011,15 @@ test('sub-thread source and private sub-thread review validate membership, skip 
   const threadApp = parseApplication({ ...card(), channelId: sourceThreadId }, store.config, g);
   assert.equal(threadApp.userId, userId);
 
-  // Block if applicant is a member of the private review thread.
-  applicantInReview = true;
+  // The operator still needs access even when the applicant is a thread member.
   const blocked = queue.manual(userId, owner);
   await queue.idle();
   assert.equal(blocked.state, 'failed');
-  assert.match(blocked.notice, /申请人不可查看/);
+  assert.match(blocked.notice, /操作者需要有权访问/);
+  assert.equal(sent.length,0);
 
-  // Succeed when applicant is not in the private review thread, even under a public parent channel.
-  applicantInReview = false;
+  // The private thread can include the applicant even under a public parent.
+  actorInReview = true;
   const job = await queue.accept(threadApp);
   await queue.idle();
   assert.equal(job.state, 'done');
