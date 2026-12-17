@@ -3521,6 +3521,7 @@ async function applyPermissionViolationPolicy(guild, entry, changedProtectedPerm
 
 const client = new Client({
   ...discordCacheOptions(Options, () => client.user?.id),
+  ...(shieldOptions && {rest:{makeRequest:shieldOptions.replyTransport.makeRequest}}),
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildMessageReactions, GatewayIntentBits.GuildModeration,
     ...(shieldOptions?.intents || [GatewayIntentBits.GuildMessages])],
   partials: [Partials.Channel, Partials.Message, Partials.Reaction, Partials.User],

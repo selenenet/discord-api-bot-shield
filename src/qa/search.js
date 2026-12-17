@@ -3,6 +3,7 @@
 const { addAbortListener } = require('node:events');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { performance } = require('node:perf_hooks');
+const { createReplyLimiter } = require('./reply-limiter');
 
 const LIMIT = 25;
 const MAX_ID = (1n << 64n) - 1n;
@@ -36,15 +37,17 @@ function object(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function validateMessage(body, scope, source) {
-  if (!object(body) || !id(body.id) || !id(body.channel_id) || !id(body.author?.id) ||
-      (body.guild_id !== undefined && !id(body.guild_id)) || typeof body.content !== 'string') {
-    throw failure('PROTOCOL', source);
-  }
-  if (body.id !== scope.messageId || body.channel_id !== scope.channelId ||
-      (body.guild_id !== undefined && body.guild_id !== scope.guildId)) {
-    throw failure('SCOPE', source);
-  }
+function replyIdFor(message, guildId) {
+  const ref = message?.message_reference;
+  if (!ref || (message.type !== undefined && message.type !== 19) ||
+      (ref.type !== undefined && ref.type !== 0) ||
+      (ref.guild_id !== undefined && ref.guild_id !== guildId) ||
+      (ref.channel_id !== undefined && ref.channel_id !== message.channel_id) ||
+      !id(ref.message_id) || ref.message_id === message.id) return null;
+  return ref.message_id;
+}
+
+function compactMessage(body) {
   const message = { id: body.id, channel_id: body.channel_id, author: { id: body.author.id }, content: body.content };
   const reference = body.message_reference;
   if ((body.type === undefined || body.type === 19) &&
@@ -56,6 +59,41 @@ function validateMessage(body, scope, source) {
     if (reference.guild_id !== undefined) message.message_reference.guild_id = reference.guild_id;
     if (Number.isSafeInteger(reference.type) && reference.type >= 0) message.message_reference.type = reference.type;
   }
+  return message;
+}
+
+// Extract a candidate only. The traversal checks access before using it.
+function embeddedReply(message, guildId) {
+  if (!object(message) || !id(guildId) || !id(message.id) || !id(message.channel_id) ||
+      (message.guild_id !== undefined && message.guild_id !== guildId) ||
+      !object(message.message_reference) || Object.hasOwn(message, 'message_snapshots')) return null;
+  const replyId = replyIdFor(message, guildId);
+  if (!replyId) return null;
+  const reply = message.referenced_message;
+  if (!object(reply) || reply.id !== replyId || reply.channel_id !== message.channel_id ||
+      (reply.guild_id !== undefined && reply.guild_id !== guildId) ||
+      !object(reply.author) || !id(reply.author.id) ||
+      typeof reply.content !== 'string' || !reply.content.trim() ||
+      (reply.type === 19 && !replyIdFor(reply,guildId)) ||
+      reply.message_reference?.type === 1 || Object.hasOwn(reply, 'message_snapshots')) return null;
+
+  const compact = compactMessage(reply);
+  if (!replyIdFor(compact, guildId)) delete compact.message_reference;
+  return compact;
+}
+
+function validateMessage(body, scope, source) {
+  if (!object(body) || !id(body.id) || !id(body.channel_id) || !id(body.author?.id) ||
+      (body.guild_id !== undefined && !id(body.guild_id)) || typeof body.content !== 'string') {
+    throw failure('PROTOCOL', source);
+  }
+  if (body.id !== scope.messageId || body.channel_id !== scope.channelId ||
+      (body.guild_id !== undefined && body.guild_id !== scope.guildId)) {
+    throw failure('SCOPE', source);
+  }
+  const message = compactMessage(body);
+  const reply = embeddedReply(body, scope.guildId);
+  if (reply) message.referenced_message = reply;
   return message;
 }
 
@@ -90,6 +128,47 @@ function headerDelay(headers) {
     ? seconds(headers.get('x-ratelimit-reset-after')) ?? 1_000
     : 0;
   return Math.max(seconds(retry) ?? 0, Number.isFinite(date) ? date - Date.now() : 0, reset);
+}
+
+function readQuota(response) {
+  const h = response.headers;
+  const number = key => /^\d+$/.test(h.get(key) ?? '') ? Number(h.get(key)) : undefined;
+  const remaining = number('x-ratelimit-remaining');
+  const resetAt = seconds(h.get('x-ratelimit-reset'));
+  const resetMs = seconds(h.get('x-ratelimit-reset-after')) ||
+    (resetAt > Date.now() ? resetAt-Date.now() : 0);
+  const limited = response.status === 429;
+  const delay = Math.max(headerDelay(h), remaining === 0 ? resetMs : 0);
+  return {
+    limit:number('x-ratelimit-limit'), remaining, resetMs, limited,
+    global:h.get('x-ratelimit-global') === 'true' || h.get('x-ratelimit-scope') === 'global',
+    delay,
+  };
+}
+
+// Install via the public discord.js makeRequest option. Only the exact GET
+// route used by reply lookups needs a shared reservation. The SDK itself
+// handles its global reservation, errors, retries and response consumption.
+function createReplyTransport(send) {
+  let pool;
+  return {
+    bind(limiter) { pool = limiter; },
+    async makeRequest(url,options) {
+      const match = pool && options.method?.toUpperCase() === 'GET' &&
+        /^https:\/\/discord\.com\/api\/v10\/channels\/(\d+)\/messages\/\d+(?:\?|$)/.exec(String(url));
+      if (!match) return send(url,options);
+      const slot = await pool.acquire(match[1],options.signal,true);
+      let quota = {};
+      try {
+        options.signal.throwIfAborted();
+        const response = await send(url,options);
+        quota = readQuota(response);
+        return response;
+      } finally {
+        slot.release(quota);
+      }
+    },
+  };
 }
 
 function responseCode(status, body) {
@@ -216,12 +295,67 @@ async function validatePage(body, scope, source, lookup) {
   };
 }
 
+// Only single-message reads may overlap. A queued page or probe is a FIFO
+// barrier: drain the active reads first, then give it exclusive access.
+function createBulesQueue(setting) {
+  const raw = String(setting ?? '').trim() || '5';
+  const cap = /^[1-5]$/.test(raw) ? Number(raw) : 1;
+  const waiting = [];
+  let active = 0, exclusive = false, limit = 1, generation = 0;
+
+  function pump() {
+    while (waiting.length && !exclusive && active < limit) {
+      if (!waiting[0].single && active) return;
+      const item = waiting.shift();
+      item.listener[Symbol.dispose]();
+      if (item.signal.aborted) {
+        item.reject(failure('ABORTED'));
+        continue;
+      }
+      exclusive = !item.single;
+      active++;
+      const admitted = generation;
+      Promise.resolve().then(() => item.task(admitted)).then(item.resolve, item.reject).finally(() => {
+        active--;
+        exclusive = false;
+        pump();
+      });
+    }
+  }
+
+  function enqueue(signal, task, single = false) {
+    if (signal.aborted) return Promise.reject(failure('ABORTED'));
+    return new Promise((resolve,reject) => {
+      const item = {signal,task,single,resolve,reject};
+      item.listener = addAbortListener(signal, () => {
+        const index = waiting.indexOf(item);
+        if (index >= 0) waiting.splice(index,1);
+        reject(failure('ABORTED'));
+        pump();
+      });
+      waiting.push(item);
+      pump();
+    });
+  }
+
+  function observe(header, started) {
+    const advertised = /^[1-5]$/.test(header ?? '') ? Math.min(Number(header),cap) : 1;
+    // Late successes from before a downgrade or a 429 cannot reopen the gate.
+    if (advertised > limit && started !== generation) return;
+    if (advertised < limit || !header) generation++;
+    limit = advertised;
+  }
+
+  return {enqueue,observe,get limit(){return limit;},get generation(){return generation;}};
+}
+
 /**
  * The caller authorizes the guild, applicant and whitelist channel before page().
  * Reuse one instance so every task shares the search queue, source and cooldown.
  */
 function createSearch({
   client,
+  replyTransport,
   env = process.env,
   fetchImpl = fetch,
   maxAttempts = 4,
@@ -236,6 +370,13 @@ function createSearch({
   }
   const rest = client?.rest;
   const hasBot = typeof rest?.get === 'function';
+  // Only the logged-in client's token is eligible, never a gateway key.
+  const configured = String(env.QA_BOT_REPLY_CONCURRENCY ?? '').trim() || '5';
+  const replyConcurrency = hasBot && client.token && /^[1-5]$/.test(configured) ? Number(configured) : 1;
+  const limiter = replyConcurrency > 1 && createReplyLimiter({
+    rest, concurrency:replyConcurrency, maxCooldownMs, cooldownError:()=>failure('COOLDOWN','bot'),
+  });
+  replyTransport?.bind(limiter);
   const sources = [
     { name: 'bot', config: hasBot ? '已配置' : '未配置', queue: Promise.resolve(), cooldownUntil: 0 },
     { ...remote('bules', env.QA_BULES_URL, env.QA_BULES_KEY), queue: Promise.resolve(), cooldownUntil: 0 },
@@ -249,6 +390,7 @@ function createSearch({
     }
   }
   const enabled = sources.filter(source => source.config === '已配置');
+  const bules = createBulesQueue(env.QA_BULES_REPLY_CONCURRENCY);
   let next = 0;
   let rotationQueue = Promise.resolve();
   let rotationCooldownUntil = 0;
@@ -259,17 +401,8 @@ function createSearch({
     if (shared) rotationCooldownUntil = Math.max(rotationCooldownUntil, until);
   }
 
-  async function waitForCooldown(signal, source, shared = false) {
-    const target = () => shared ? Math.max(source.cooldownUntil, rotationCooldownUntil) : source.cooldownUntil;
-    let remaining = Math.ceil(target() - performance.now());
-    if (remaining > maxCooldownMs) throw failure('COOLDOWN', source.name);
-    while (remaining > 0) {
-      await sleep(remaining, undefined, { signal });
-      remaining = Math.ceil(target() - performance.now());
-    }
-  }
-
   function enqueue(source, signal, task) {
+    if (source === sources[1]) return bules.enqueue(signal,task);
     const pending = source.queue.then(() => {
       if (signal.aborted) throw failure('ABORTED');
       return task();
@@ -308,21 +441,33 @@ function createSearch({
     }
   }
 
-  async function remoteRequest(source, route, query, signal, shared = false) {
-    const url = new URL(`/api/v10${route}`, source.origin);
+  async function remoteRequest(source, route, query, signal, shared = false, onQuota) {
+    // A native lookup uses only the logged-in client and Discord's fixed
+    // origin. The two configurable origins only ever see their own keys.
+    const native = source === sources[0];
+    const generation = bules.generation;
+    const url = new URL(`/api/v10${route}`, native ? 'https://discord.com' : source.origin);
     if (query) url.search = query.toString();
     let response;
     try {
       response = await abortable(fetchImpl(url, {
         method: 'GET',
-        headers: { Authorization: `Bot ${source.key}`, Accept: 'application/json' },
+        headers: {
+          Authorization: `Bot ${native ? client.token : source.key}`, Accept: 'application/json',
+          ...(native ? {'User-Agent':'DiscordBot (https://github.com/xizikangx-ui/discord-api-bot, 1.0)'} : {}),
+        },
         redirect: 'manual',
         signal,
       }), signal);
     } catch {
       return { code: 'NETWORK' };
     }
-    coolDown(source, headerDelay(response.headers), shared);
+    if (native) {
+      onQuota(readQuota(response));
+    } else {
+      coolDown(source, headerDelay(response.headers), shared);
+      if (source === sources[1] && response.status === 429) bules.observe(null,generation);
+    }
     if (response.headers.get('x-proxy-partial')?.toLowerCase() === 'true') {
       void response.body?.cancel?.().catch(() => {});
       return { code: 'PARTIAL', status: response.redirected ? undefined : response.status };
@@ -338,7 +483,12 @@ function createSearch({
     } catch {
       return { code: code ?? (signal.aborted ? 'NETWORK' : 'PROTOCOL') };
     }
-    return { body, code: code ?? responseCode(response.status, body) };
+    const result = { body, code: code ?? responseCode(response.status, body) };
+    if (source === sources[1] && !result.code) {
+      const header = response.headers.get('x-qa-reply-concurrency');
+      result.confirm = () => bules.observe(header,generation);
+    }
+    return result;
   }
 
   async function lookupThread(channelId, signal, source, shared = false) {
@@ -348,17 +498,33 @@ function createSearch({
     return source === sources[0] ? run() : enqueue(sources[0], signal, run);
   }
 
-  async function withRetries(source, signal, request, shared = false) {
-    for (let attempt = 0; ; attempt++) {
-      await waitForCooldown(signal, source, shared);
+  async function withRetries(source, signal, request, shared = false, single = false) {
+    const pooled = single && source === sources[1];
+    let attempt = 0;
+    const once = async admitted => {
+      // Recheck after every await. A sibling can receive a 429 between
+      // admission and dispatch, invalidating a previously granted slot.
+      for (;;) {
+        const until = shared ? Math.max(source.cooldownUntil, rotationCooldownUntil) : source.cooldownUntil;
+        const remaining = Math.ceil(until - performance.now());
+        if (remaining <= 0) break;
+        if (remaining > maxCooldownMs) throw failure('COOLDOWN', source.name);
+        await sleep(remaining, undefined, {signal});
+      }
       if (signal.aborted) throw failure('ABORTED');
+      if (pooled && admitted !== bules.generation) return null;
       const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]);
-      const { body, code, delay } = await request(requestSignal);
+      const result = await request(requestSignal);
       if (signal.aborted) throw failure('ABORTED');
-      if (!code) return body;
-      if (!['INDEX', 'RATE', 'NETWORK', 'SERVER'].includes(code)) throw failure(code, source.name);
-      coolDown(source, Math.max(seconds(body?.retry_after) ?? 0, delay ?? 0, retryBaseMs * 2 ** attempt), shared);
-      if (attempt + 1 === maxAttempts) throw failure(code, source.name);
+      if (!result.code) return result;
+      if (!['INDEX', 'RATE', 'NETWORK', 'SERVER'].includes(result.code)) throw failure(result.code, source.name);
+      coolDown(source, Math.max(seconds(result.body?.retry_after) ?? 0, result.delay ?? 0, retryBaseMs * 2 ** attempt), shared);
+      if (++attempt === maxAttempts) throw failure(result.code, source.name);
+      return null;
+    };
+    for (;;) {
+      const result = pooled ? await bules.enqueue(signal,once,true) : await once();
+      if (result) return result.body;
     }
   }
 
@@ -368,13 +534,18 @@ function createSearch({
     const query = queryFor(scope);
     if (scope.probe) query.set('limit', '1');
     try {
-      const body = await withRetries(source, signal, requestSignal => source.name === 'bot'
-        ? botRequest(route, query, requestSignal, shared)
-        : remoteRequest(source, route, query, requestSignal, shared), shared);
+      let confirm;
+      const body = await withRetries(source, signal, async requestSignal => {
+        if (source.name === 'bot') return botRequest(route,query,requestSignal,shared);
+        const result = await remoteRequest(source,route,query,requestSignal,shared);
+        confirm = result.confirm;
+        return result;
+      }, shared);
       const page = await validatePage(body, scope, source.name,
         channelId => lookupThread(channelId, signal, source, shared));
       const { messages } = page;
       if (signal.aborted) throw failure('ABORTED');
+      confirm?.();
       source.last = (scope.probe ? '自测' : '') + (messages.length ? `成功（${messages.length} 条）` : '成功（空页）');
       if (shared && messages.length && !scope.threadIds && !scope.probe) {
         next = (enabled.indexOf(source) + 1) % enabled.length;
@@ -430,6 +601,36 @@ function createSearch({
     return abortable(pending, signal);
   }
 
+  // Queue and retry waits do not consume the per-attempt HTTP timeout.
+  async function nativeMessage(route, scope, signal) {
+    for (let attempt=0; attempt<maxAttempts; attempt++) {
+      const slot = await limiter.acquire(scope.channelId,signal);
+      let quota = {delay:0};
+      try {
+        signal.throwIfAborted();
+        const requestSignal = AbortSignal.any([signal,AbortSignal.timeout(requestTimeoutMs)]);
+        const result = await remoteRequest(sources[0],route,undefined,requestSignal,false,headers=>{
+          quota = headers;
+          slot.observe(quota);
+          if (quota.global && quota.limited) coolDown(sources[0],quota.delay);
+        });
+        signal.throwIfAborted();
+        if (result.status === 404) return null;
+        if (!result.code) return validateMessage(result.body,scope,'bot');
+        if (!['RATE','NETWORK','SERVER','INDEX'].includes(result.code)) throw failure(result.code,'bot');
+        quota.delay = Math.max(quota.delay,seconds(result.body?.retry_after) ?? 0,retryBaseMs * 2 ** attempt);
+        if (quota.limited && !quota.delay) quota.delay = 1000;
+        if (quota.limited && (quota.global || result.body?.global === true)) {
+          quota.global = true;
+          coolDown(sources[0],quota.delay);
+        }
+        if (attempt+1 === maxAttempts) throw failure(result.code,'bot');
+      } finally {
+        slot.release(quota);
+      }
+    }
+  }
+
   // The caller authorizes the channel or thread before looking up its message.
   async function message(input) {
     if (!object(input)) throw failure('INPUT');
@@ -443,15 +644,21 @@ function createSearch({
     if (!target) throw failure('CONFIG', source);
     const route = `/channels/${channelId}/messages/${messageId}`;
     try {
-      return await enqueue(target, signal, () => withRetries(target, signal, async requestSignal => {
+      if (source === 'bot' && limiter) {
+        return await nativeMessage(route,{guildId,channelId,messageId},signal);
+      }
+      const read = () => withRetries(target, signal, async requestSignal => {
         const result = source === 'bot'
           ? await botRequest(route, undefined, requestSignal)
           : await remoteRequest(target, route, undefined, requestSignal);
         if (result.status === 404) return { body: null };
         if (result.status === 401 || result.status === 403) return { code: 'AUTH' };
         if (result.code) return result;
-        return { body: validateMessage(result.body, { guildId, channelId, messageId }, source) };
-      }));
+        const body = validateMessage(result.body, { guildId, channelId, messageId }, source);
+        result.confirm?.();
+        return { body };
+      }, false, true);
+      return await (source === 'bules' ? read() : enqueue(target,signal,read));
     } catch (error) {
       const reason = signal.aborted ? 'ABORTED' : Object.keys(REASONS).find(
         code => error?.code === `QA_SEARCH_${code}`,
@@ -526,7 +733,9 @@ function createSearch({
       .join('\n');
   }
 
-  return { page, message, boundary, probe, status, sources: () => enabled.map(source => source.name) };
+  return { page, message, boundary, probe, status, replyConcurrency,
+    get bulesReplyConcurrency() { return bules.limit; },
+    sources: () => enabled.map(source => source.name) };
 }
 
-module.exports = { createSearch, abortable };
+module.exports = { createSearch, createReplyTransport, abortable, embeddedReply, replyIdFor };

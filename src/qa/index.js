@@ -1,6 +1,7 @@
 'use strict';
 const path = require('node:path');
-const { ChannelType, GatewayIntentBits, MessageFlags } = require('discord.js');
+const { ChannelType, DefaultRestOptions, GatewayIntentBits, MessageFlags } = require('discord.js');
+const { createReplyTransport, createSearch } = require('./search');
 const { ID, initialConfig, parseApplication } = require('./application');
 const { command, createPanel } = require('./panel');
 
@@ -10,6 +11,7 @@ function setup(env) {
   const owner = env.QA_OWNER_ID?.trim();
   if (!ID.test(guildId) || !ID.test(owner)) throw new Error('盾构需要有效的 QA_GUILD_ID 和 QA_OWNER_ID。');
   return { guildId, owner, defaults:initialConfig(env), directory:env.QA_DATA_DIR || path.resolve('data/qa'),
+    replyTransport:createReplyTransport(DefaultRestOptions.makeRequest),
     intents:[GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent] };
 }
 
@@ -22,12 +24,11 @@ function createShield({ client, options, decryptLegacy }) {
     const guild = client.guilds.cache.get(guildId);
     if (!guild) throw new Error('盾构服务器不可用');
     const { openStore } = require('./store');
-    const { createSearch } = require('./search');
     const { createDelivery } = require('./delivery');
     const { createQueue } = require('./queue');
     store = openStore({ directory, guildId, defaults:options.defaults, decryptLegacy });
     store.prune();
-    const search = createSearch({ client });
+    const search = createSearch({ client, replyTransport:options.replyTransport });
     const delivery = createDelivery(guild, store);
     queue = createQueue({ store, guild, owner, delivery, search });
     panel = createPanel({ store, guild, owner, search, queue });
@@ -66,6 +67,7 @@ function createShield({ client, options, decryptLegacy }) {
     panel = null;
     await pending;
     await queue?.stop();
+    options.replyTransport?.bind(null);
     store?.close();
   }
   return { start, receive, handle, stop };

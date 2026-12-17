@@ -7,9 +7,9 @@ const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { MessageFlags, ChannelType, GatewayIntentBits } = require('discord.js');
 const { setup, command } = require('../src/qa');
-const { initialConfig, parseApplication } = require('../src/qa/application');
+const { initialConfig, parseApplication, applicationRoles, access } = require('../src/qa/application');
 const { createPanel } = require('../src/qa/panel');
-const { createDelivery, splitReports } = require('../src/qa/delivery');
+const { createDelivery, splitReports, summary } = require('../src/qa/delivery');
 const { createQueue } = require('../src/qa/queue');
 const { openStore } = require('../src/qa/store');
 const { createSearch } = require('../src/qa/search');
@@ -66,14 +66,190 @@ test('opt in, single command and structured application parsing', () => {
   assert.equal(parseApplication(duplicate,defaults,guild),undefined);
   assert.equal(parseApplication(card(),{...defaults,role:owner},guild),undefined);
 });
+const volunteer='100000000000000009', unrelated='100000000000000010';
+function roleGuild() {
+  return {...guild,roles:{cache:new Map([...guild.roles.cache,
+    [volunteer,{name:'答疑志愿者'}],[unrelated,{name:'答疑志愿者（实习）'}],[gid,{name:'@everyone'}],
+  ])}};
+}
+function volunteerCard(status) {
+  const message=card(status);
+  message.id='1111111111111111112';
+  message.embeds[0].title='身份组申请：答疑志愿者';
+  message.embeds[0].fields.find(f=>f.name==='申请身份组').value='<@&'+volunteer+'>';
+  message.embeds[0].footer.text='申请编号 volunteer-002';
+  return message;
+}
+
+test('both applications enqueue for the same person, deduplicate votes and update separately',async t=>{
+  const store=memory(t), g=roleGuild();
+  const queue=createQueue({store,guild:g,owner,search:{page:async()=>({messages:[]})},delivery:output});
+  const receive=m=>queue.accept(parseApplication(m,store.config,g));
+  const ai=await receive(card());
+  const helper=await receive(volunteerCard());
+  await receive(volunteerCard());
+  await queue.idle();
+  assert.equal(store.jobs.length,2);
+  assert.equal(helper.roleId,volunteer);
+  assert.ok(summary(g,helper).includes('<@&'+volunteer+'>'));
+  await receive(volunteerCard('已通过'));
+  assert.equal(helper.decision,'已通过');
+  assert.equal(ai.decision,'待审核');
+  assert.equal(access(store.config,owner,{user:{id:userId},member:{roles:[role,volunteer]}}),0);
+});
+
+test('Parliament volunteer vote uses the full role name, keeps AI and queues only once',async t=>{
+  const g=roleGuild(), store=memory(t);
+  g.roles.cache.get(volunteer).name='答疑区志愿者';
+  const message=volunteerCard('🗳️ 投票中');
+  const embed=message.embeds[0];
+  embed.title='📜 身份组申请：答疑区志愿者';
+  embed.footer.text='申请编号 ab12cd34ef56';
+  embed.fields.push({name:'待审核',value:'1'},{name:'支持票数',value:'0 / 5'});
+  const parsed=parseApplication(message,store.config,g);
+  assert.equal(parsed.applicationId,'ab12cd34ef56');
+  assert.equal(parsed.userId,userId);
+  assert.equal(parsed.roleId,volunteer);
+  assert.equal(parsed.decision,'待审核');
+  const queue=createQueue({store,guild:g,owner,search:{page:async()=>({messages:[]})},delivery:output});
+  await queue.accept(parsed);
+  embed.fields.at(-1).value='1 / 5';
+  await queue.accept(parseApplication(message,store.config,g));
+  await queue.idle();
+  assert.equal(store.jobs.length,1);
+  assert.equal(parseApplication(card(),{...defaults,role:volunteer},g).roleId,role);
+  assert.equal(parseApplication(message,{...defaults,role},g).roleId,volunteer);
+  assert.equal(parseApplication(message,{...defaults,applicationRoleIds:[role]},g),undefined);
+  g.roles.cache.get(unrelated).name='答疑志愿者';
+  assert.deepEqual(applicationRoles(defaults,g).ids,[role,volunteer]);
+  g.roles.cache.set('100000000000000011',{name:'答疑区志愿者'});
+  assert.deepEqual(applicationRoles(defaults,g),{ids:[role],unresolved:['答疑区志愿者']});
+});
+
+test('configured application IDs survive renames and never match a replacement role by name',()=>{
+  const g=roleGuild();
+  const cfg=initialConfig({...env,QA_APPLICATION_ROLE_IDS:volunteer+', '+role+','+volunteer});
+  g.roles.cache.get(volunteer).name='renamed';
+  g.roles.cache.get(unrelated).name='答疑区志愿者';
+  g.roles.cache.set(role,{name:'类脑自研答疑ai'});
+  assert.deepEqual(applicationRoles({...cfg,role:unrelated},g).ids,[volunteer,role]);
+  assert.equal(parseApplication(card(),cfg,g).roleId,role);
+  assert.equal(parseApplication(volunteerCard(),cfg,g).roleId,volunteer);
+  g.roles.cache.delete(volunteer);
+  assert.deepEqual(applicationRoles(cfg,g),{ids:[role],unresolved:[volunteer]});
+  assert.equal(parseApplication(volunteerCard(),cfg,g),undefined);
+  for(const invalid of [gid,role+',',role+',wrong',Array.from({length:11},(_,i)=>String(BigInt(role)+BigInt(i))).join(',')]){
+    assert.throws(()=>initialConfig({...env,QA_APPLICATION_ROLE_IDS:invalid}),/申请身份组/);
+  }
+});
+
+test('restart reads current application role defaults while preserving panel overrides',t=>{
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'qa-role-defaults-'));
+  t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
+  const open=ids=>openStore({directory,guildId:gid,defaults:initialConfig({...env,QA_APPLICATION_ROLE_IDS:ids})});
+  const g=roleGuild();
+  const first=open(role);
+  first.configure({applicationRoleIds:[unrelated]});
+  first.close();
+  const second=open(role+','+volunteer);
+  try {
+    assert.deepEqual(applicationRoles(second.config,g).ids,[unrelated]);
+    second.configure({applicationRoleIds:[]});
+    assert.deepEqual(applicationRoles(second.config,g).ids,[role,volunteer]);
+  } finally {second.close();}
+  const third=open('');
+  try {assert.deepEqual(third.config.defaultRoleIds,[]);} finally {third.close();}
+});
+
+test('legacy role ID remains pinned, volunteers match only by exact unique name or explicit ID',()=>{
+  const g=roleGuild();
+  const switched={...defaults,role:volunteer};
+  assert.equal(parseApplication(card(),switched,g).roleId,role);
+  assert.equal(parseApplication(volunteerCard(),switched,g).roleId,volunteer);
+  const config={...defaults,role:unrelated};
+  assert.deepEqual(applicationRoles(config,g).ids,[unrelated,volunteer]);
+  assert.equal(parseApplication(card(),config,g),undefined);
+  assert.equal(parseApplication(volunteerCard(),config,g).roleId,volunteer);
+  const wrong=volunteerCard();
+  wrong.embeds[0].fields.find(f=>f.name==='申请身份组').value='<@&'+unrelated+'>';
+  assert.equal(parseApplication(wrong,defaults,g),undefined);
+  g.roles.cache.get(unrelated).name='答疑志愿者';
+  assert.equal(parseApplication(volunteerCard(),defaults,g),undefined);
+  assert.deepEqual(applicationRoles(defaults,g).unresolved,['答疑志愿者']);
+  assert.equal(parseApplication(volunteerCard(),{...defaults,applicationRoleIds:[volunteer]},g).roleId,volunteer);
+});
+
+test('owner can edit the application allowlist, restore both defaults and keep reviewer access separate',async t=>{
+  const store=memory(t),g=roleGuild();
+  store.configure({role,auto:false,reviewers:[unrelated]});
+  const panel=createPanel({store,guild:g,owner,queue:{},search:{}});
+  async function click(action,values) {
+    let response;
+    const send=async p=>{response=p;};
+    await panel.handle({guildId:gid,user:{id:owner},commandName:'盾构',isChatInputCommand:()=>!action,
+      customId:action && 'qa:'+owner+':'+store.session(owner)+':'+action,
+      values,reply:send,editReply:send,deferUpdate:async()=>{}});
+    return response;
+  }
+  await click();
+  const settings=await click('settings');
+  const picker=settings.components[0].components[4].components[0];
+  assert.deepEqual(picker.default_values.map(r=>r.id),[role,volunteer]);
+  assert.equal(picker.min_values,0);
+  assert.ok(picker.max_values>=2);
+  assert.match(JSON.stringify(await click('role',[volunteer])),/旧选择未保存/);
+  assert.deepEqual(applicationRoles(store.config,g).ids,[role,volunteer]);
+  const action=picker.custom_id.split(':').pop();
+  await click(action,[role,volunteer]);
+  assert.deepEqual(store.config.applicationRoleIds,[role,volunteer]);
+  await click(action,[role]);
+  assert.equal(parseApplication(volunteerCard(),store.config,g),undefined);
+  for (const ids of [[gid],[role,owner],Array(11).fill(role)]) {
+    assert.match((await click(action,ids)).content,/请选择本服/);
+    assert.deepEqual(store.config.applicationRoleIds,[role]);
+  }
+  await click(action,[]);
+  assert.deepEqual(applicationRoles(store.config,g).ids,[role,volunteer]);
+  assert.deepEqual(store.config.reviewers,[unrelated]);
+  assert.equal(store.config.auto,false);
+});
+
+test('review messages show the four collection stages with a linked application and a separate result',()=>{
+  const job={...app,source:defaults.source,state:'running',count:0};
+  const header='答疑记录 '+app.applicationId+'（[原申请](https://discord.com/channels/'+gid+'/'+defaults.source+'/'+messageId+')） '+
+    '<@'+userId+'> 申请 <@&'+role+'>（待审核）\n\n';
+  const progress=()=>summary(guild,job).replace(/<t:\d+:T>/,'01:04:00');
+  const time='\n更新于 01:04:00，跑完会另发一条结果';
+  assert.equal(progress(),header+'正在启动采集…'+time);
+  job.count=1850;
+  assert.equal(progress(),header+'正在拉取聊天记录，已获取 1850 条'+time);
+  job.count=3000;
+  job.replies={level:1,resolved:1299,total:2186,missing:5,cached:200,embedded:100,lookups:{bot:499,bules:500},rate:3.2};
+  assert.equal(progress(),header+'聊天记录已拉完（3000 条），正在补全引用原文\n'+
+    '第 1 层：1299/2186（5 条获取失败）\n复用 300，单查 999，约 3.2 条/秒，还剩约 5 分钟'+time);
+  job.state='done';
+  Object.assign(job.replies,{level:3,resolved:3700,total:3700,missing:16});
+  assert.equal(progress(),header+'采集完成，共 3000 条记录，可以开始审核了\n引用原文：3700/3700（16 条获取失败）');
+  job.elapsedMs=1112000;
+  assert.match(progress(),/引用原文：3700\/3700（16 条获取失败）\n用时 18 分 32 秒$/);
+  job.elapsedMs=3600000;
+  assert.match(progress(),/用时 1 小时$/);
+  job.decision='已通过';
+  assert.doesNotMatch(progress(),/可以开始审核了|跑完会另发/);
+  const manual=summary(guild,{state:'done',applicationId:'manual-123',userId,count:3,decision:'手动采集'});
+  assert.doesNotMatch(manual,/原申请|申请 <@&|undefined|引用原文/);
+});
+
 test('pending message -> one thread, short pages, plaintext cache, report and incremental refresh', async t => {
   const store = memory(t);
+  let clock=0;
+  t.mock.method(performance,'now',()=>clock);
   const edits = [], sent = [], starts = [], calls = [];
   const everyone = {};
   const permissionsFor = member => ({ has:()=>member !== everyone && member?.user?.id !== userId });
   const thread = { id:messageId,parentId:defaults.review,isThread:()=>true,
-    send:async payload => {sent.push(payload); return {id:'1234'};},
-    messages:{edit:async (id,payload)=>edits.push(payload)} };
+    send:async payload => {sent.push(payload); return {id:String(sent.length)};},
+    messages:{edit:async (id,payload)=>edits.push({id,...payload})} };
   const review = { id:defaults.review, guildId:gid, type:ChannelType.GuildText, permissionsFor,
     messages:{fetch:async () => ({ ...card(), hasThread:!!starts.length, startThread:async options=>{starts.push(options);return thread;} })} };
   const g = {...guild,roles:{...guild.roles,everyone},channels:{fetch:async id=>{
@@ -84,6 +260,8 @@ test('pending message -> one thread, short pages, plaintext cache, report and in
   const pages = [[hit('120000000000000002')],[hit('120000000000000001')],[],[],
     [hit('120000000000000003')],[],[]];
   const search = createSearch({env:{},client:{rest:{get:async (path,{query})=>{
+    if (!calls.length) clock+=1112000;
+    if (calls.length===4) clock+=7000;
     calls.push(Object.fromEntries(query));
     const items = pages.shift();
     return {messages:items.map(m=>[m]), total_results:calls.length === 1 ? 2 : items.length};
@@ -100,27 +278,53 @@ test('pending message -> one thread, short pages, plaintext cache, report and in
   assert.equal(calls[1].max_id,'120000000000000002');
   assert.equal(calls[3].channel_id,defaults.channels[1]);
   assert.equal(starts.length,1);
-  assert.equal(sent.length,1);
-  const html = edits.at(-1).files[0].attachment.toString();
+  assert.equal(sent.length,2);
+  assert.equal(edits.length,1);
+  assert.equal(edits[0].id,'1');
+  assert.equal(edits[0].content,'已完成采集，共 2 条，耗时 18 分 32 秒。[查看报告](https://discord.com/channels/'+gid+'/'+messageId+'/2)');
+  assert.deepEqual(edits[0].allowedMentions.parse,[]);
+  assert.match(sent[0].content,/正在启动采集…\n更新于 <t:\d+:T>，跑完会另发一条结果/);
+  assert.equal(sent[0].files,undefined);
+  assert.equal(job.posts[0],'1');
+  assert.equal(job.reportId,'2');
+  assert.match(sent[1].content,/采集完成，共 2 条记录，可以开始审核了/);
+  assert.match(sent[1].content,/用时 18 分 32 秒$/);
+  assert.deepEqual(sent[1].allowedMentions.parse,[]);
+  const html = sent[1].files[0].attachment.toString();
   assert.match(html,/abcd1234ef56/);
   assert.match(html,/test 120000000000000001/);
   assert.doesNotMatch(html,/secret/);
+  clock+=3600000;
   queue.resume(job,owner);
   await queue.idle();
   assert.equal(job.count,3);
   assert.equal(calls[4].min_id,'120000000000000002');
   assert.equal(starts.length,1);
-  assert.equal(sent.length,1);
+  assert.equal(sent.length,3);
+  assert.equal(job.reportId,'3');
+  assert.match(sent[2].content,/采集完成，共 3 条记录，可以开始审核了/);
+  assert.match(sent[2].content,/用时 7 秒$/);
+  assert.equal(edits.at(-1).content,'已完成采集，共 3 条，耗时 7 秒。[查看报告](https://discord.com/channels/'+gid+'/'+messageId+'/3)');
+  assert.match(sent[2].files[0].attachment.toString(),/test 120000000000000003/);
+  assert.equal(new Set(sent.map(m=>m.nonce)).size,3);
+  assert.ok(sent.every(m=>m.enforceNonce));
+  assert.ok(edits.every(m=>m.id==='1' && !m.files));
   await queue.accept({...app,decision:'已通过'});
+  assert.equal(edits.at(-1).id,'3');
+  assert.equal(sent.length,3);
   assert.match(edits.at(-1).content,/已通过/);
+  assert.match(edits.at(-1).content,/用时 7 秒$/);
   assert.deepEqual(edits.at(-1).allowedMentions.parse,[]);
 });
 test('aborted search never commits late results, and cancelled task resumes at its own cursor', async t => {
   const store = memory(t);
+  let clock=0;
+  t.mock.method(performance,'now',()=>clock);
   let release, entered;
   const pending = new Promise(resolve=>{entered=resolve;});
   const calls = [];
   const search = {page:async ({before})=>{
+    clock+=1000;
     calls.push(before);
     if (calls.length === 1) return {messages:[hit('120000000000000002')]};
     if (calls.length === 2) {
@@ -132,16 +336,20 @@ test('aborted search never commits late results, and cancelled task resumes at i
   const queue = createQueue({store,search,delivery:output,guild,owner});
   const job = await queue.accept(app);
   await pending;
+  clock+=3000;
   queue.cancel(job);
   release({messages:[hit('120000000000000001')]});
   await queue.idle();
   assert.equal(job.state,'cancelled');
   assert.equal(store.records(job).length,1);
+  assert.equal(job.elapsedMs,5000);
+  clock+=3600000;
   queue.resume(job,owner);
   await queue.idle();
   assert.equal(job.state,'done');
   assert.equal(calls[2],calls[1]);
   assert.equal(job.count,1);
+  assert.equal(job.elapsedMs,7000);
 });
 test('manual delivery refuses a public review room before the first search', async t=>{
   const store = memory(t);
@@ -230,24 +438,25 @@ test('five thousand answers can share one HTML report, larger ones split by rend
   assert.ok(more.length>1 && more.every(b=>b.length<=20*1024*1024));
 });
 
-test('an upload size rejection retries once with smaller files and reuses the review post',async t=>{
+test('a size rejection splits new posts and retries reuse only this run’s report IDs',async t=>{
   const store=memory(t);
   const everyone={}, files=[], edited=[];
   const channel={id:defaults.review,guildId:gid,type:ChannelType.GuildText,
     permissionsFor:m=>({has:()=>m!==everyone && m?.user?.id!==userId}),
-    send:async p=>{files.push(p.files[0].attachment.length);return {id:'next'};},
-    messages:{edit:async (id,p)=>{
-      edited.push(id);
+    send:async p=>{
       if (p.files[0].attachment.length>8*1024*1024) throw Object.assign(new Error(),{status:413});
       files.push(p.files[0].attachment.length);
-    }}};
+      return {id:files.length===1?'next':'report'};
+    },
+    messages:{edit:async id=>edited.push(id)}};
   const g={...guild,roles:{...guild.roles,everyone},channels:{fetch:async id=>({...channel,id})}};
   const job={id:'demo',review:channel.id,userId,applicationId:'demo',scopes:[],posts:['original']};
   const delivery=createDelivery(g,{...store,records:()=>Array.from({length:1000},(_,i)=>({
     id:String(1500000000000000000n+BigInt(i)),channelId:defaults.channels[0],content:'答'.repeat(3000),
   }))});
   await delivery.publish(job,new AbortController().signal);
-  assert.deepEqual(edited,['original','original']);
+  assert.deepEqual(edited,[]);
+  assert.equal(job.reportId,'report');
   assert.equal(files.length,2);
   assert.ok(files.every(n=>n<=8*1024*1024));
   assert.equal(job.reportLimit,8*1024*1024);
@@ -256,29 +465,26 @@ test('an upload size rejection retries once with smaller files and reuses the re
   const updates=[];
   channel.messages.edit=async id=>{updates.push(id);throw Object.assign(new Error(),{status:500});};
   await assert.rejects(delivery.publish(job,new AbortController().signal),{status:500});
-  assert.deepEqual(updates,['original']);
+  assert.deepEqual(updates,['report']);
   updates.length=0;
   channel.messages.edit=async (id,p)=>updates.push([id,p.attachments,p.files.length]);
   await delivery.publish(job,new AbortController().signal);
-  assert.deepEqual(updates,[['original',[],1],['next',[],0]]);
+  assert.deepEqual(updates,[['report',[],1],['next',[],0]]);
   assert.deepEqual(job.posts,['original','next']);
   job.reportLimit=8*1024*1024;
   await delivery.publish(job,new AbortController().signal);
-  assert.deepEqual(updates.slice(-2),[['next',[],1],['original',[],1]]);
+  assert.deepEqual(updates.slice(-2),[['next',[],1],['report',[],1]]);
   assert.deepEqual(job.retired,[]);
 });
 
-test('Tier 3 tries a larger progress edit, then caps all new messages and retries on a size rejection', async t=>{
+test('Tier 3 caps every new post at 24 MiB, sends the completion last and leaves progress untouched', async t=>{
   const store=memory(t);
   const everyone={}, sends=[], edits=[];
   const MiB=1024*1024;
   const channel={id:defaults.review,guildId:gid,type:ChannelType.GuildText,
     permissionsFor:m=>({has:()=>m!==everyone && m?.user?.id!==userId}),
-    send:async p=>{sends.push(p.files[0].attachment.length);return {id:'continuation'};},
-    messages:{edit:async (id,p)=>{
-      edits.push(p.files[0].attachment.length);
-      if (edits.length===1) throw Object.assign(new Error(),{code:40005});
-    }}};
+    send:async p=>{sends.push(p);return {id:String(sends.length)};},
+    messages:{edit:async id=>edits.push(id)}};
   const g={...guild,premiumTier:3,roles:{...guild.roles,everyone},channels:{fetch:async id=>({...channel,id})}};
   const job={id:'demo',review:channel.id,userId,applicationId:'demo',scopes:[],posts:['first']};
   const content='答'.repeat(3800);
@@ -286,10 +492,65 @@ test('Tier 3 tries a larger progress edit, then caps all new messages and retrie
     id:String(1500000000000000000n+BigInt(i)),channelId:defaults.channels[0],content,
   }))});
   await delivery.publish(job,new AbortController().signal);
-  assert.ok(edits[0]>25*MiB && edits[0]<=40*MiB);
-  assert.equal(edits.length,2);
-  assert.equal(job.reportLimit,24*MiB);
-  assert.ok(edits[1]<=24*MiB && sends.length>0 && sends.every(n=>n<=24*MiB));
+  assert.deepEqual(edits,[]);
+  assert.equal(sends.length,2);
+  assert.ok(sends.every(p=>p.files[0].attachment.length<=24*MiB));
+  assert.match(sends[0].content,/第 2\/2 份/);
+  assert.match(sends[1].content,/采集完成.*第 1\/2 份/);
+  assert.equal(job.reportId,'2');
+});
+
+test('interrupted multipart send resumes the same report and does not post completion early',async t=>{
+  const store=memory(t), everyone={}, sends=[], edits=[];
+  const channel={id:defaults.review,guildId:gid,type:ChannelType.GuildText,
+    permissionsFor:m=>({has:()=>m!==everyone && m?.user?.id!==userId}),
+    send:async p=>{
+      sends.push(p);
+      if (sends.length===2) throw Object.assign(new Error(),{status:500});
+      return {id:String(sends.length)};
+    },
+    messages:{edit:async (id,p)=>edits.push({id,p})}};
+  const g={...guild,roles:{...guild.roles,everyone},channels:{fetch:async id=>({...channel,id})}};
+  const records=Array.from({length:1000},(_,i)=>({
+    id:String(1500000000000000000n+BigInt(i)),channelId:defaults.channels[0],content:'答'.repeat(3000),
+  }));
+  const job={id:'test',review:channel.id,userId,applicationId:'test',scopes:[],posts:['progress'],state:'running'};
+  const delivery=createDelivery(g,store);
+  const signal=new AbortController().signal;
+  job.reportLimit=8*1024*1024;
+  await assert.rejects(delivery.publish(job,signal,null,records),{status:500});
+  assert.equal(job.reportId,undefined);
+  assert.deepEqual(job.posts,['progress','1']);
+  assert.doesNotMatch(sends[0].content,/采集完成/);
+  const restored=structuredClone(job);
+  await delivery.publish(restored,signal,{},records);
+  assert.deepEqual(edits.map(e=>e.id),['1']);
+  assert.equal(restored.reportId,'3');
+  assert.equal(sends[1].nonce,sends[2].nonce);
+  assert.match(sends[2].content,/采集完成/);
+});
+
+test('refreshing a legacy combined progress and report post never edits the old files',async t=>{
+  const store=memory(t), everyone={}, sends=[], edits=[];
+  const channel={id:defaults.review,guildId:gid,type:ChannelType.GuildText,
+    permissionsFor:m=>({has:()=>m!==everyone && m?.user?.id!==userId}),
+    send:async p=>{sends.push(p);return {id:String(sends.length)};},
+    messages:{edit:async id=>edits.push(id)}};
+  const g={...guild,roles:{...guild.roles,everyone},channels:{fetch:async id=>({...channel,id})}};
+  const job={id:'legacy',review:defaults.review,source:defaults.source,userId,applicationId:'legacy',
+    decision:'手动采集',scopes:defaults.channels.map(channelId=>({channelId})),count:0,
+    posts:['old-report','old-part'],retired:[1],state:'done'};
+  store.jobs.push(job);
+  store.save(job);
+  const queue=createQueue({store,guild:g,owner,delivery:createDelivery(g,store),search:{page:async()=>({messages:[]})}});
+  queue.resume(job,owner);
+  await queue.idle();
+  assert.equal(job.state,'done');
+  assert.deepEqual(edits,['1']);
+  assert.equal(sends.length,2);
+  assert.equal(job.reportId,'2');
+  assert.deepEqual(job.posts,['1']);
+  assert.equal(job.retired,undefined);
 });
 
 test('only confirmed Discord attachment paths are cached, with the original filename positions',t=>{
@@ -550,7 +811,38 @@ test('direct mixed and private-only pages advance without storing private messag
   assert.equal(job.count,2);
 });
 
-test('manual refresh replaces a deleted report once, never on ordinary updates or forbidden edits', async t => {
+test('deleted progress cannot fail a delivered report, and wait and upload time are excluded',async t=>{
+  const store=memory(t), everyone={}, sent=[], edits=[];
+  const secondUser='100000000000000040';
+  let clock=0;
+  t.mock.method(performance,'now',()=>clock);
+  const channel={id:defaults.review,guildId:gid,type:ChannelType.GuildText,
+    permissionsFor:m=>({has:()=>m!==everyone && ![userId,secondUser].includes(m?.user?.id)}),
+    send:async p=>{
+      sent.push(p);
+      if (p.files) clock+=60000;
+      return {id:String(sent.length)};
+    },
+    messages:{edit:async (id,p)=>{
+      edits.push({id,content:p.content,sent:sent.length});
+      throw Object.assign(new Error(),{status:404,code:10008});
+    }}};
+  const g={...guild,roles:{...guild.roles,everyone},channels:{fetch:async id=>({...channel,id})}};
+  const queue=createQueue({store,guild:g,owner,delivery:createDelivery(g,store),
+    search:{page:async()=>{clock+=1500;return {messages:[]};}}});
+  const first=queue.manual(userId,owner);
+  const second=queue.manual(secondUser,owner);
+  await queue.idle();
+  assert.equal(sent.length,4);
+  assert.deepEqual(edits.map(e=>[e.id,e.sent]),[['1',2],['3',4]]);
+  for (const job of [first,second]) {
+    assert.equal(job.state,'done');
+    assert.equal(job.elapsedMs,3000);
+    assert.match(sent[Number(job.reportId)-1].content,/用时 3 秒$/);
+  }
+});
+
+test('manual refresh recovers missing progress, never on ordinary updates or forbidden edits', async t => {
   const store=memory(t);
   const everyone={};
   const sent=[], edits=[];
@@ -570,17 +862,20 @@ test('manual refresh replaces a deleted report once, never on ordinary updates o
   queue.resume(job,owner);
   await queue.idle();
   assert.equal(job.state,'failed');
-  assert.equal(sent.length,1);
+  assert.equal(sent.length,2);
   error=Object.assign(new Error(),{status:404,code:10008});
   const send=channel.send;
   channel.send=async payload=>{error=null;return send(payload);};
   queue.resume(job,owner);
   await queue.idle();
   assert.equal(job.state,'done');
-  assert.equal(sent.length,2);
-  assert.notEqual(sent[0].nonce,sent[1].nonce);
-  assert.equal(job.posts[0],'2');
-  assert.equal(edits.at(-1),'2');
+  assert.equal(sent.length,4);
+  assert.equal(new Set(sent.map(m=>m.nonce)).size,4);
+  assert.equal(job.posts[0],'3');
+  assert.equal(job.reportId,'4');
+  assert.equal(sent[2].files,undefined);
+  assert.ok(sent[3].files.length);
+  assert.deepEqual(edits,['1','3']);
 });
 
 test('delayed channel validation cannot overwrite settings after session replacement or job admission',async t=>{
@@ -665,7 +960,7 @@ test('sub-thread source and private sub-thread review validate membership, skip 
         throw Object.assign(new Error('Unknown Member'), { status: 404, code: 10007 });
       },
     },
-    send: async payload => { archived = false; sent.push(payload); return { id: '5555' }; },
+    send: async payload => { archived = false; sent.push(payload); return { id: sent.length===1?'4444':'5555' }; },
     messages: { edit: async (id, payload) => { assert.equal(archived, false); edits.push(payload); } },
   };
   const parentText = { id: parentTextId, guildId: gid, type: ChannelType.GuildText, permissionsFor: publicPerms };
@@ -702,8 +997,10 @@ test('sub-thread source and private sub-thread review validate membership, skip 
   await queue.idle();
   assert.equal(job.state, 'done');
   assert.equal(job.postChannelId, reviewThreadId);
-  assert.equal(sent.length, 1);
-  assert.ok(edits.length >= 1);
+  assert.equal(sent.length, 2);
+  assert.equal(job.reportId,'5555');
+  assert.equal(edits.length,1);
+  assert.ok(edits[0].content.endsWith('[查看报告](https://discord.com/channels/'+gid+'/'+reviewThreadId+'/5555)'));
 
   // Re-archive thread and verify decision update unarchives before editing.
   archived = true;

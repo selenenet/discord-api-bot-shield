@@ -4,8 +4,8 @@ const assert = require('node:assert/strict');
 const { ChannelType } = require('discord.js');
 const { openStore } = require('../src/qa/store');
 const { createQueue } = require('../src/qa/queue');
-const { createDelivery } = require('../src/qa/delivery');
-const { collectReplies } = require('../src/qa/replies');
+const { createDelivery, replyProgress } = require('../src/qa/delivery');
+const { collectReplies, captureReplies } = require('../src/qa/replies');
 const { createSearch } = require('../src/qa/search');
 const { replyIdFor } = require('../src/qa/replies');
 
@@ -23,8 +23,12 @@ function fixture(t) {
   const permissionsFor=m=>({has:()=>m!==everyone && m?.user?.id!==user});
   const guild={id:gid,roles:{everyone},members:{me:bot,fetch:async ({user})=>({user:{id:user}})},
     channels:{fetch:async id=>({guildId:gid,id,type:id===thread?ChannelType.PublicThread:ChannelType.GuildText,
-      parentId:id===thread?parent:null,permissionsFor,send:async()=>({id:'post'}),
-      messages:{edit:async (_,p)=>{if(p.files)sent.push(p.files[0].attachment.toString());}}})}};
+      parentId:id===thread?parent:null,permissionsFor,send:async p=>{
+        if (!p.files) return {id:'progress'};
+        sent.push(p.files[0].attachment.toString());
+        return {id:'report-'+sent.length};
+      },
+      messages:{edit:async (_,p)=>assert.equal(p.files,undefined)}})}};
   const delivery=createDelivery(guild,store);
   const queueFor=search=>createQueue({store,guild,owner,delivery,search});
   return {store,guild,delivery,sent,queueFor};
@@ -106,6 +110,132 @@ test('wrong guild, cross-channel, forward and thread starter never become a look
   assert.equal(replyIdFor({...m,type:21},gid),null);
 });
 
+test('a slow source does not block unclaimed work; each source keeps one request in flight',async t=>{
+  const {store}=fixture(t);
+  const gate=Promise.withResolvers(), active=new Set(), seen=new Set();
+  const job={id:'dynamic',userId:user,scopes:[{channelId:parent}]};
+  store.save(job);
+  const messages=Array.from({length:53},(_,i)=>({id:mid(i+100),channelId:parent,parentId:parent,
+    replyId:mid(i+1),replyChecked:true}));
+  const writes=[], save=store.saveReplies;
+  store.saveReplies=(job,batch)=>{writes.push(batch.length);save(job,batch);};
+  const search={sources:()=>['bot','bules','gateway'],message:async ({messageId,source})=>{
+    assert.equal(active.has(source),false);
+    assert.equal(seen.has(messageId),false);
+    active.add(source);
+    seen.add(messageId);
+    if(source==='gateway')await gate.promise;
+    active.delete(source);
+    return {...msg(1,null),id:messageId};
+  }};
+  const work=collectReplies({job,messages,store,search,guildId:gid,signal:new AbortController().signal,
+    canRead:async()=>true,onProgress:()=>{}});
+  await new Promise(resolve=>setImmediate(resolve));
+  const beforeRelease=seen.size;
+  gate.resolve();
+  await work;
+  assert.equal(beforeRelease,53);
+  assert.equal(job.replies.lookups.gateway,1);
+  assert.equal(job.replies.resolved,53);
+  assert.deepEqual(writes,[25,25,3]);
+  assert.equal(store.replies(job).length,53);
+  assert.equal(messages.every(m=>m.context[0].id===m.replyId),true);
+});
+
+test('search and single-message embeds save requests without persisting unrelated fields or stale snapshots',async t=>{
+  const {store,sent,queueFor}=fixture(t);
+  const other=(n,ref)=>({...msg(n,ref,'original '+n),author:{id:owner,username:'secret-name'}});
+  const row={...msg(12,11),referenced_message:other(11,10)};
+  const calls=[];
+  let refresh=false;
+  const search=createSearch({env:{},client:{rest:{get:async (path,{query})=>{
+    if (path.endsWith('/search')) {
+      const rows=query.has('max_id') || query.has('min_id') ? [] : [[row]];
+      return {total_results:rows.length,messages:rows};
+    }
+    calls.push(path);
+    if (refresh) throw Object.assign(new Error(),{status:404});
+    return {...other(10,9),referenced_message:{...other(9,8),referenced_message:other(8,null)}};
+  }}}});
+  const queue=queueFor(search);
+  const job=queue.manual(user,owner);
+  await queue.idle();
+  assert.equal(job.state,'done');
+  assert.deepEqual(calls,['/channels/'+parent+'/messages/'+mid(10)]);
+  assert.equal(job.replies.embedded,2);
+  assert.equal(job.replies.lookups.bot,1);
+  assert.equal(store.replies(job).length,3);
+  assert.match(sent[0],/original 9[\s\S]*original 10[\s\S]*original 11/);
+  assert.doesNotMatch(sent[0],/original 8|secret-name/);
+  assert.doesNotMatch(JSON.stringify(store.records(job)),/original|secret-name/);
+  refresh=true;
+  queue.resume(job,owner);
+  await queue.idle();
+  assert.equal(calls.at(-1),'/channels/'+parent+'/messages/'+mid(11));
+  assert.doesNotMatch(sent[1],/original 11/);
+  assert.match(sent[1],/原文不可用/);
+});
+
+test('permission checks share a parent only within an authorized run and still inspect each thread',async t=>{
+  const {guild,delivery}=fixture(t);
+  const other=mid(30),calls=[];
+  const fetch=guild.channels.fetch;
+  guild.channels.fetch=async id=>{
+    calls.push(id);
+    if(id===other)return {...await fetch(thread),id};
+    return fetch(id);
+  };
+  const parents=new Map();
+  assert.deepEqual(await Promise.all([thread,other].map(id=>delivery.canReadReplies(id,parent,null,parents))),[true,true]);
+  assert.deepEqual(calls,[thread,other,parent]);
+  assert.equal(await delivery.canReadReplies(thread,parent,null,new Map()),true);
+  assert.deepEqual(calls,[thread,other,parent,thread,parent]);
+});
+
+test('a rejected parent check does not hide a later accessible thread',async t=>{
+  const {guild,delivery}=fixture(t);
+  const parents=new Map(),fetch=guild.channels.fetch;
+  let attempts=0;
+  guild.channels.fetch=async id=>{
+    if (id===parent && !attempts++) throw Object.assign(new Error(),{status:403});
+    return fetch(id);
+  };
+  assert.equal(await delivery.canReadReplies(thread,parent,null,parents),false);
+  assert.equal(await delivery.canReadReplies(thread,parent,null,parents),true);
+  assert.equal(attempts,2);
+});
+
+test('expired, deleted and explicitly refreshed candidates always require a new lookup',async t=>{
+  const {store}=fixture(t);
+  for (const reason of ['old','deleted','refresh']) {
+    const job={id:reason,scopes:[{channelId:parent}],refreshReplies:reason==='refresh'};
+    const hit={...msg(12,11),referenced_message:msg(11,null,'stale')};
+    let calls=0;
+    const search={sources:()=>['bot'],page:async()=>({messages:[hit]}),message:async()=>{calls++;return null;}};
+    const pages=captureReplies(search,gid);
+    await pages.page({});
+    assert.equal(pages.hints.size,1);
+    if(reason==='old') pages.hints.values().next().value.at-=301000;
+    if(reason==='deleted'){
+      hit.referenced_message=null;
+      await pages.page({});
+    }
+    const messages=[{id:mid(12),replyId:mid(11),channelId:parent,parentId:parent,replyChecked:true}];
+    await collectReplies({job,messages,store,search,guildId:gid,signal:new AbortController().signal,
+      canRead:async()=>true,onProgress:()=>{},hints:pages.hints});
+    assert.equal(calls,1);
+    assert.deepEqual(messages[0].context,[{id:mid(11),unavailable:true}]);
+  }
+});
+
+test('running progress distinguishes reuse, original lookups and the current layer estimate',()=>{
+  const replies={level:2,resolved:150,total:200,cached:60,embedded:30,lookups:{bot:40,bules:20},rate:2};
+  const text=replyProgress({state:'running',replies});
+  assert.match(text,/第 2 层：累计 150\/200/);
+  assert.match(text,/复用 90，单查 60，约 2.0 条\/秒，还剩约 25 秒/);
+  assert.doesNotMatch(replyProgress({state:'done',replies}),/还剩约|复用|获取失败/);
+});
+
 test('legacy reference IDs must pass a fresh root check before any expansion',async t=>{
   const {store}=fixture(t);
   const job={id:'legacy',userId:user,index:0,count:0,scopes:[{channelId:parent}]};
@@ -145,12 +275,14 @@ test('only a verified public thread can supply reply text even when a gateway re
   assert.equal(await delivery.canReadReplies(thread,review),false);
   const original=guild.channels.fetch;
   guild.channels.fetch=async id=>({...await original(id),...(id===thread?{type:ChannelType.PrivateThread}:{})});
-  const queue=queueFor({sources:()=>['bot'],page:async({before})=>({messages:before?[]:[msg(10,7,'answer',thread)]}),
+  const item={...msg(10,7,'answer',thread),referenced_message:msg(7,null,'hidden-text',thread)};
+  const queue=queueFor({sources:()=>['bot'],page:async({before})=>({messages:before?[]:[item]}),
     message:async()=>assert.fail('private thread lookup')});
   const job=queue.manual(user,owner);
   await queue.idle();
   assert.equal(job.state,'done');
   assert.match(sent[0],/原文不可用/);
+  assert.doesNotMatch(sent[0],/hidden-text/);
 });
 
 test('cancellation ignores late original messages, then resumes from the persisted reply cache',async t=>{

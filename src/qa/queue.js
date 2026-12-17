@@ -4,7 +4,7 @@ const { randomBytes } = require('node:crypto');
 const { Notice } = require('./delivery');
 const { access, ID } = require('./application');
 const { supplement } = require('./threads');
-const { collectReplies } = require('./replies');
+const { collectReplies, captureReplies } = require('./replies');
 
 const busy = j => j.state === 'queued' || j.state === 'running';
 const SHARD_PAGE_SIZE = 25;
@@ -107,7 +107,7 @@ function createQueue({ store, search, delivery, guild, owner }) {
     return true;
   }
 
-  async function runShards(job, signal, maybeUpdate) {
+  async function runShards(job, signal, maybeUpdate, pages) {
     const scopeIndex = job.index;
     const channelId = job.scopes[scopeIndex].channelId;
     const shardIds = job.scopes[scopeIndex].shards.filter(s => !s.done).map(s => s.id);
@@ -121,7 +121,7 @@ function createQueue({ store, search, delivery, guild, owner }) {
           shardSignal.throwIfAborted();
           const shard = job.scopes[scopeIndex]?.shards?.find(s => s.id === shardId);
           if (!shard || shard.done) break;
-          const page = await search.page({
+          const page = await pages.page({
             guildId: guild.id,
             userId: job.userId,
             channelId,
@@ -151,6 +151,12 @@ function createQueue({ store, search, delivery, guild, owner }) {
     const controller = new AbortController();
     current = { job, controller };
     const { signal } = controller;
+    // Count active collection time across attempts, excluding queue and pause time.
+    const started = performance.now();
+    const carried = job.elapsedMs ?? 0;
+    const elapsed = () => carried + Math.floor(performance.now() - started);
+    let reportTarget;
+    let collected = false;
     job.state = 'running';
     delete job.replies;
     save(job);
@@ -160,19 +166,22 @@ function createQueue({ store, search, delivery, guild, owner }) {
       const actor = await getActor(job);
       signal.throwIfAborted();
       await delivery.begin(job, actor, signal);
+      const pages = captureReplies(search,guild.id,!job.refreshReplies);
       let last = Date.now();
       let updating = false;
       const maybeUpdate = () => {
         if (updating || Date.now() - last <= 30000) return;
         updating = true;
         last = Date.now();
+        job.elapsedMs = elapsed();
+        save(job);
         updatePromise = delivery.update(job).catch(() => {}).finally(() => { updating = false; });
       };
       while (job.index < job.scopes.length) {
         signal.throwIfAborted();
         const scope = job.scopes[job.index];
         if (scope.shards?.length) {
-          await runShards(job, signal, maybeUpdate);
+          await runShards(job, signal, maybeUpdate, pages);
           await updatePromise;
           signal.throwIfAborted();
           const refreshed = job.scopes[job.index];
@@ -183,14 +192,14 @@ function createQueue({ store, search, delivery, guild, owner }) {
             continue;
           }
           if (refreshed.received < refreshed.expected) job.notice = '索引总数有变化，仅展示本次可检索的记录。';
-          await supplement({ job, scope: refreshed, guild, store, search, signal });
+          await supplement({ job, scope: refreshed, guild, store, search:pages, signal });
           signal.throwIfAborted();
           store.completeScope(job);
           continue;
         }
         const { channelId, before, after } = scope;
         const firstPage = !before;
-        const page = await search.page({ guildId: guild.id, userId: job.userId, channelId, before, after, signal,
+        const page = await pages.page({ guildId: guild.id, userId: job.userId, channelId, before, after, signal,
           verify:true, primary:firstPage || !!scope.primaryOnly || !!scope.directCursor });
         signal.throwIfAborted();
         if (!page.messages.length && !page.cursor) {
@@ -201,7 +210,7 @@ function createQueue({ store, search, delivery, guild, owner }) {
             continue;
           }
           if (scope.received < scope.expected) job.notice = '索引总数有变化，仅展示本次可检索的记录。';
-          await supplement({ job, scope, guild, store, search, signal });
+          await supplement({ job, scope, guild, store, search:pages, signal });
           signal.throwIfAborted();
         }
         store.savePage(job, page.messages, channelId, page);
@@ -214,17 +223,22 @@ function createQueue({ store, search, delivery, guild, owner }) {
       signal.throwIfAborted();
       const messages = store.records(job);
       const reader = await getActor(job);
+      const parents = new Map();
       await collectReplies({
-        job, messages, store, search, guildId:guild.id, signal,
-        canRead:(channelId,parentId)=>delivery.canReadReplies(channelId,parentId,reader),
+        job, messages, store, search, guildId:guild.id, signal, hints:pages.hints,
+        canRead:(channelId,parentId)=>delivery.canReadReplies(channelId,parentId,reader,parents),
         onProgress:maybeUpdate,
       });
       await updatePromise;
       signal.throwIfAborted();
-      await delivery.publish(job, signal, job.replies ? await getActor(job) : reader, messages);
+      job.elapsedMs = elapsed();
+      collected = true;
+      reportTarget = await delivery.publish(job, signal, job.replies ? await getActor(job) : reader, messages);
       signal.throwIfAborted();
+      delete job.refreshReplies;
       job.state = 'done';
     } catch (error) {
+      if (!collected) job.elapsedMs = elapsed();
       await updatePromise;
       if (!signal.aborted) {
         job.state = 'failed';
@@ -238,6 +252,11 @@ function createQueue({ store, search, delivery, guild, owner }) {
     } finally {
       current = null;
       save(job);
+    }
+    // The report is already delivered and committed. A stale progress post
+    // must never turn that success into a failed job or trigger a repost.
+    if (job.state === 'done' && reportTarget) {
+      await delivery.finishProgress(job, reportTarget).catch(() => {});
     }
   }
   function wake() {
@@ -285,7 +304,15 @@ function createQueue({ store, search, delivery, guild, owner }) {
       // An explicit refresh must not republish a deleted third-party answer.
       // Failed/interrupted runs keep their checkpoints instead.
       store.clearReplies(job);
+      job.refreshReplies = true;
       job.index = 0;
+      delete job.elapsedMs;
+      // Start a new report generation only on an explicit incremental run.
+      // Older jobs used the progress post itself as the completed report.
+      job.previousReportId = job.reportId || job.posts[0];
+      job.posts = job.reportId ? job.posts.slice(0, 1) : [];
+      delete job.reportId;
+      delete job.retired;
     }
     job.state = 'queued';
     job.actorId = actorId;

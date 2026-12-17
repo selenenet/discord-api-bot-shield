@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const { setTimeout: sleep } = require('node:timers/promises');
 const test = require('node:test');
 const { REST } = require('discord.js');
-const { createSearch } = require('../src/qa/search');
+const { createSearch, embeddedReply, replyIdFor } = require('../src/qa/search');
 
 const scope = { guildId: '100', userId: '200', channelId: '300', before: '900', after: '400' };
 const message = (id, fields) => ({ id, author: { id: scope.userId }, channel_id: scope.channelId, ...fields });
@@ -419,6 +419,85 @@ test('boundary probes quantile offsets and ascending floor without exposing priv
 });
 
 const lookup = { guildId: scope.guildId, channelId: scope.channelId, messageId: '800', source: 'bot' };
+
+function replyHit(overrides) {
+  return message('800', {
+    hit: true, type: 19, guild_id: scope.guildId, content: 'reply',
+    message_reference: { type: 0, message_id: '799', channel_id: scope.channelId, guild_id: scope.guildId },
+    referenced_message: message('799', { content: 'original', author: { id: '201' } }),
+    ...overrides,
+  });
+}
+
+test('reuses one sanitized embedded reply from a search hit or single-message response', async () => {
+  const hit = replyHit();
+  const original = hit.referenced_message;
+  original.type = 19;
+  original.message_reference = { message_id: '798', extra: 'ignored' };
+  Object.defineProperty(original, 'referenced_message', {
+    get() { assert.fail('must not read deeper replies'); },
+  });
+  Object.defineProperty(original.author, 'username', {
+    get() { assert.fail('must only read the original author ID'); },
+  });
+  const expected = message('799', {
+    author: { id: '201' }, content: 'original', message_reference: { message_id: '798' },
+  });
+  const search = create({
+    client: bot(async route => route.endsWith('/search') ? result([hit]) : hit),
+  });
+
+  const page = await search.page(scope);
+  assert.deepEqual(page.messages, [hit]);
+  assert.deepEqual(embeddedReply(page.messages[0], scope.guildId), expected);
+  assert.equal(replyIdFor(expected, scope.guildId), '798');
+  const single = await search.message(lookup);
+  assert.deepEqual(single.referenced_message, expected);
+  assert.deepEqual(embeddedReply(single, scope.guildId), expected);
+  assert.equal(embeddedReply(single.referenced_message, scope.guildId), null);
+  assert.notEqual(single.referenced_message.author, original.author);
+});
+
+test('falls back for unusable embedded replies while preserving valid reference metadata', async () => {
+  const hit = replyHit();
+  const original = hit.referenced_message;
+  let body;
+  const search = create({ client: bot(async () => body) });
+  const overrides = [
+    { type: 21 },
+    { message_reference: { ...hit.message_reference, type: 1 } },
+    { message_reference: { ...hit.message_reference, message_id: '800' } },
+    { message_reference: { ...hit.message_reference, message_id: 'bad' } },
+    { message_reference: { ...hit.message_reference, channel_id: '301' } },
+    { message_reference: { ...hit.message_reference, guild_id: '101' } },
+    { referenced_message: undefined },
+    { referenced_message: null },
+    ...[
+      { id: '798' }, { channel_id: '301' }, { guild_id: '101' }, { guild_id: null },
+      { author: {} }, { author: { id: '0' } }, { content: undefined }, { content: '' }, { content: ' \n ' },
+      { type: 19, message_reference: undefined },
+      { message_reference: { type: 1, message_id: '798' } },
+      { message_snapshots: [{ message: { content: 'forwarded' } }] },
+    ].map(fields => ({ referenced_message: { ...original, ...fields } })),
+  ];
+  for (const fields of overrides) {
+    body = replyHit(fields);
+    assert.equal(embeddedReply(body, scope.guildId), null);
+    const single = await search.message(lookup);
+    assert.equal(Object.hasOwn(single, 'referenced_message'), false);
+    if (!Object.hasOwn(fields, 'message_reference') && body.type === 19) {
+      assert.deepEqual(single.message_reference, hit.message_reference);
+    }
+  }
+  assert.equal(embeddedReply(hit, '101'), null);
+  for (const nextReference of [
+    { message_id: '799' }, { message_id: '798', channel_id: '301' },
+    { message_id: '798', guild_id: '101' }, { message_id: 'invalid' },
+  ]) {
+    body = replyHit({ referenced_message: { ...original, message_reference: nextReference } });
+    assert.deepEqual((await search.message(lookup)).referenced_message, original);
+  }
+});
 
 test('gets one message from each explicit source without query parameters or search rotation', async () => {
   const body = message('800', {
