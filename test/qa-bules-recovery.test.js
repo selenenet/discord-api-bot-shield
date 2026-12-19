@@ -159,21 +159,64 @@ test('Bules reply recovery', { timeout: 3000 }, async t => {
     assert.ok(messages.every(message => message.context[0].content === 'reply ' + message.replyId));
   });
 
-  for (const { delay, step, attempts } of [
-    { delay: '0.02', step: 3000, attempts: 12 },
-    { delay: '35', step: longDelay, attempts: 9 },
-  ]) {
-    await t.test('exits persistent 429s with Retry-After ' + delay, async () => {
-      const { search, calls } = fixture(() => rateLimit(delay));
-      const { task } = collect(search);
-      const done = assert.rejects(task, { code: 'QA_SEARCH_REPLY_RATE' });
-      void done.catch(() => {});
-      await turn();
-      for (let i = 1; i < attempts; i++) await advance(step);
-      await done;
-      assert.equal(calls.length, attempts);
-    });
-  }
+  await t.test('continues past twelve 429s and five minutes, without marking the reply missing', async () => {
+    const { search, calls } = fixture((id,n) => n <= 16 ? rateLimit('35', n%2===0) : Response.json(original(id)));
+    const { task, job, messages } = collect(search);
+    const done = assert.doesNotReject(task);
+    void done.catch(() => {});
+    await turn();
+    for (let i=1; i<=16; i++) {
+      await advance(longDelay-1);
+      assert.equal(calls.length,i);
+      await advance(1);
+    }
+    await done;
+    assert.equal(calls.length,17);
+    assert.ok(calls.every(c=>c.id==='400' && c.source==='bules'));
+    assert.equal(job.replies.missing,0);
+    assert.equal(job.replies.resolved,1);
+    assert.equal(messages[0].context[0].id,'400');
+  });
+
+  await t.test('a single long Retry-After is respected across timer chunks', async () => {
+    const { search, calls } = fixture((id,n) => n===1 ? rateLimit('601') : Response.json(original(id)));
+    const {task}=collect(search);
+    const done=assert.doesNotReject(task);
+    void done.catch(()=>{});
+    await turn();
+    await advance(600_999);
+    assert.equal(calls.length,1);
+    await advance(1);
+    await done;
+    assert.equal(calls.length,2);
+  });
+
+  await t.test('cancelling an indefinite wait releases the queue and preserves the cooldown',async()=>{
+    const { search,calls }=fixture((id,n)=>n===1 ? rateLimit('600',true) : Response.json(original(id)));
+    const abort=new AbortController();
+    const get=(id,signal)=>search.message({...scope,messageId:id,signal,onRateWait(){}});
+    const stopped=assert.rejects(get('400',abort.signal),{code:'QA_SEARCH_ABORTED'});
+    await turn();
+    await advance(360_000);
+    abort.abort();
+    await stopped;
+    const next=get('401');
+    await turn();
+    await advance(239_999);
+    assert.equal(calls.length,1);
+    await advance(1);
+    assert.equal((await next).id,'401');
+    assert.deepEqual(calls.map(c=>c.id),['400','401']);
+  });
+
+  await t.test('ordinary server failures still exhaust their own budget',async()=>{
+    const { search,calls }=fixture(()=>Response.json({}, {status:503}));
+    const done=assert.rejects(collect(search).task,{code:'QA_SEARCH_SERVER'});
+    await turn();
+    for(const ms of [1,2,4]) await advance(ms);
+    await done;
+    assert.equal(calls.length,4);
+  });
 
   await t.test('leaves 401, 403 and 404 single-message handling unchanged', async () => {
     for (const status of [401, 403, 404]) {

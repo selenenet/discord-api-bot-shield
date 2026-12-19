@@ -6,8 +6,6 @@ const { performance } = require('node:perf_hooks');
 const { createReplyLimiter } = require('./reply-limiter');
 
 const LIMIT = 25;
-const BULES_WAIT_MS = 5 * 60_000;
-const BULES_RATE_ATTEMPTS = 12;
 const MAX_ID = (1n << 64n) - 1n;
 const LABELS = { bot: '主 Bot', bules: 'Bules', gateway: '网关' };
 const REASONS = {
@@ -23,8 +21,6 @@ const REASONS = {
   NETWORK: '搜索连接失败或超时',
   SERVER: '搜索服务暂不可用',
   COOLDOWN: '搜索渠道仍在冷却，请稍后重试',
-  REPLY_BUSY: '网关持续繁忙，已保存进度，请稍后点「断点续采」',
-  REPLY_RATE: '引用原文仍受限流，已保存进度，请稍后点「断点续采」',
 };
 
 function failure(code, source) {
@@ -302,7 +298,7 @@ async function validatePage(body, scope, source, lookup) {
 // Only single-message reads may overlap. A queued page or probe is a FIFO
 // barrier: drain the active reads first, then give it exclusive access.
 function createBulesQueue(setting) {
-  const raw = String(setting ?? '').trim() || '5';
+  const raw = String(setting ?? '').trim() || '2';
   const cap = /^[1-5]$/.test(raw) ? Number(raw) : 1;
   const waiting = [];
   let active = 0, exclusive = false, limit = 1, generation = 0;
@@ -538,36 +534,35 @@ function createSearch({
     // The collector opts into extended waits. Probes and page requests
     // retain their existing short retry budget.
     const recover = pooled && typeof onRateWait === 'function';
-    const deadline = performance.now() + BULES_WAIT_MS;
-    let attempt = 0, rateAttempts = 0;
-    const limited = () => failure(source.busy ? 'REPLY_BUSY' : 'REPLY_RATE',source.name);
+    let attempt = 0;
+    let rateBackoff = Math.max(1, retryBaseMs);
     const once = async admitted => {
       // Recheck after every await. A sibling can receive a 429 between
       // admission and dispatch, invalidating a previously granted slot.
       for (;;) {
         const until = shared ? Math.max(source.cooldownUntil, rotationCooldownUntil) : source.cooldownUntil;
-        const remaining = Math.ceil(until - performance.now());
+        const now = performance.now();
+        const remaining = Math.ceil(until - now);
         if (remaining <= 0) break;
-        if (recover && source.rateUntil > performance.now()) {
-          if (until > deadline) throw limited();
+        if (recover && source.rateUntil > now) {
           onRateWait({until:Date.now()+remaining, busy:source.busy});
         } else if (remaining > maxCooldownMs) throw failure('COOLDOWN', source.name);
-        await sleep(remaining, undefined, {signal});
+        // Recheck long waits in chunks. Node otherwise reduces an overflowing
+        // timer to 1 ms. Never shorten the actual server deadline.
+        await sleep(Math.min(remaining, 60_000), undefined, {signal});
       }
       if (signal.aborted) throw failure('ABORTED');
       if (pooled && admitted !== bules.generation) return null;
-      if (recover && rateAttempts && performance.now() >= deadline) throw limited();
       const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]);
       const result = await request(requestSignal);
       if (signal.aborted) throw failure('ABORTED');
       if (!result.code) return result;
       if (!['INDEX', 'RATE', 'NETWORK', 'SERVER'].includes(result.code)) throw failure(result.code, source.name);
       if (recover && result.code === 'RATE') {
-        // A short busy/429 burst must not consume the network error budget.
-        // Respect the full server delay, capping only our own backoff.
-        const backoff = Math.min(30_000, retryBaseMs * 2 ** rateAttempts);
-        noteBulesLimit(source, Math.max(seconds(result.body?.retry_after) ?? 0, backoff), result.busy);
-        if (++rateAttempts >= BULES_RATE_ATTEMPTS || source.rateUntil > deadline) throw limited();
+        // Only the locally chosen interval is capped. A 429 never consumes
+        // network retries and the caller can abort even during a long wait.
+        noteBulesLimit(source, Math.max(seconds(result.body?.retry_after) ?? 0, rateBackoff), result.busy);
+        rateBackoff = Math.min(60_000, rateBackoff * 2);
         return null;
       }
       coolDown(source, Math.max(seconds(result.body?.retry_after) ?? 0, result.delay ?? 0, retryBaseMs * 2 ** attempt), shared);

@@ -300,6 +300,31 @@ test('only a verified public thread can supply reply text even when a gateway re
   assert.doesNotMatch(sent[0],/hidden-text/);
 });
 
+test('withdrawing an application during a Bules rate wait releases the next job', {timeout:3000}, async t=>{
+  const {store,guild}=fixture(t);
+  store.configure({auto:true});
+  const waiting=Promise.withResolvers(), published=[];
+  const search=createSearch({env:{QA_BULES_URL:'https://bules.invalid',QA_BULES_KEY:'offline'},
+    fetchImpl:async()=>Response.json({retry_after:600},{status:429})});
+  const queue=createQueue({store,guild,owner,
+    search:{...search,page:async({userId,before})=>({messages:userId===user && !before?[msg(10,7)]:[]})},
+    delivery:{begin:async()=>{},canReadReplies:async()=>true,
+      update:async job=>{if(job.replies?.bulesWait)waiting.resolve();},
+      publish:async job=>{published.push(job.id);}}});
+  t.after(()=>queue.stop());
+  const app={applicationId:'withdrawn',userId:user,messageId:mid(500),roleId:mid(501),decision:'待审核'};
+  const first=await queue.accept(app);
+  const next=queue.manual(owner,owner);
+  await waiting.promise;
+  assert.equal(next.state,'queued');
+  await queue.accept({...app,decision:'已结束'});
+  await queue.idle();
+  assert.equal(first.state,'cancelled');
+  assert.equal(first.count,1);
+  assert.equal(next.state,'done');
+  assert.deepEqual(published,[next.id]);
+});
+
 test('cancellation ignores late original messages, then resumes from the persisted reply cache',async t=>{
   const {store,sent,queueFor}=fixture(t);
   const entered=Promise.withResolvers(),late=Promise.withResolvers(),calls=[];

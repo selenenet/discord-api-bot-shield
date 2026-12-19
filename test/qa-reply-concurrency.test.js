@@ -173,7 +173,7 @@ test('single-worker and invalid configuration use the Discord SDK, never native 
   }
 });
 
-for (const bulesLimit of [1,5]) test('dispatcher mixes channels and reaches 5+'+bulesLimit+'+1 without duplicate or missing replies',async()=>{
+for (const bulesLimit of [1,2,5]) test('dispatcher mixes channels and reaches 5+'+bulesLimit+'+1 without duplicate or missing replies',async()=>{
   const peaks={},inFlight={};
   let peak=0;
   const {search,calls}=makeSearch(async call=>{
@@ -189,6 +189,7 @@ for (const bulesLimit of [1,5]) test('dispatcher mixes channels and reaches 5+'+
     }
     return result;
   },{env:{QA_BULES_URL:'https://bules.invalid',QA_BULES_KEY:'a',
+    ...(bulesLimit===5 ? {QA_BULES_REPLY_CONCURRENCY:'5'} : {}),
     QA_GATEWAY_URL:'https://gateway.invalid',QA_GATEWAY_KEY:'b'}});
   const messages=Array.from({length:80},(_,n)=>({
     id:String(1000+n),replyId:String(200+n),replyChecked:true,parentId:'300',channelId:String(301+Math.floor(n/4)),
