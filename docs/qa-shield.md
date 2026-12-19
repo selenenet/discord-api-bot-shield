@@ -15,7 +15,7 @@
 | --- | --- |
 | QA_AUTO_COLLECT | 初始自动采集开关。填 1 或未设置时，模块启用后自动采集匹配的待审核申请。填 0 仅开启面板。已有面板设置优先 |
 | QA_BOT_REPLY_CONCURRENCY | 主 Bot 单条引用查询同时在途的请求数上限，默认 5。可设 2 到 5，设为 1 恢复 discord.js 串行查询。无效值会回退到串行 |
-| QA_BULES_REPLY_CONCURRENCY | Bules 单条引用查询的本地并发上限，默认 2，可填 1 至 5。设为 1 或配置无效时串行。已明确设置的值优先 |
+| QA_BULES_REPLY_CONCURRENCY | Bules 单条引用查询的本地并发上限，默认 4，可填 1 至 5。设为 1 或配置无效时串行。已明确设置的值优先 |
 | QA_GUILD_ID | 唯一授权服务器。开启现有服务器限制时必须在 DISCORD_GUILD_IDS 内 |
 | QA_OWNER_ID | 盾构固定所有者。只作用于本模块，不改变全局管理员或信任名单 |
 | QA_APPLICATION_BOT_ID | 发布申请卡片的 Bot 用户 ID，每次启动从环境读取 |

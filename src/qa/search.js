@@ -298,7 +298,7 @@ async function validatePage(body, scope, source, lookup) {
 // Only single-message reads may overlap. A queued page or probe is a FIFO
 // barrier: drain the active reads first, then give it exclusive access.
 function createBulesQueue(setting) {
-  const raw = String(setting ?? '').trim() || '2';
+  const raw = String(setting ?? '').trim() || '4';
   const cap = /^[1-5]$/.test(raw) ? Number(raw) : 1;
   const waiting = [];
   let active = 0, exclusive = false, limit = 1, generation = 0;

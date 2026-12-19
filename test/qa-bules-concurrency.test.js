@@ -31,7 +31,7 @@ function fixture(transport, options={}) {
 
 test('only validated Bules responses enable parallel reads, capped by both peers',async()=>{
   for(const [header,setting,expected] of [[null,'5',1],['6','5',1],['5, 5','5',1],['5','2',2],
-    ['2','5',2],['5','0',1],['5','1',1],['5',undefined,2],['5','',2],['5','5',5]]) {
+    ['2','5',2],['5','0',1],['5','1',1],['5',undefined,4],['5','',4],['5','5',5]]) {
     let active=0,peak=0;
     const {search,get,page}=fixture(async id=>{
       peak=Math.max(peak,++active);
@@ -130,7 +130,7 @@ test('a missing header downgrades the pool even when older parallel reads return
 test('a 429 racing a new admission cannot dispatch during cooldown or restore a stale limit',async()=>{
   const {get,search}=fixture(id=>{
     if (id==='401') return Response.json({retry_after:60},{status:429,headers:{'Retry-After':'60'}});
-    if (id!=='400') assert.equal(search.bulesReplyConcurrency,2,'dispatch after cooldown began');
+    if (id!=='400') assert.equal(search.bulesReplyConcurrency,4,'dispatch after cooldown began');
     return response(id);
   });
   await get(400);
@@ -160,7 +160,7 @@ test('a cold one-layer resume expands after its first valid reply, drains worker
   const job={scopes:[{channelId:'200'}],userId:'300'};
   await collectReplies({job,messages,search,store:{replies:()=>[],saveReplies(){}},
     guildId:'100',signal:new AbortController().signal,canRead:async()=>true,onProgress(){}});
-  assert.equal(peak,2);
+  assert.equal(peak,4);
   assert.equal(active,0);
   assert.equal(calls.length,30);
   assert.equal(new Set(calls).size,30);
