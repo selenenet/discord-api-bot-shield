@@ -114,7 +114,14 @@ async function collectReplies({ job, messages, store, search, guildId, signal, c
     if (firstError) throw firstError;
   }
   async function fetchOriginal({channelId,id},source) {
-    const result = await search.message({guildId,channelId,messageId:id,source,signal:requestSignal});
+    const result = await search.message({
+      guildId,channelId,messageId:id,source,signal:requestSignal,
+      onRateWait(wait) {
+        if (requestSignal.aborted || source !== 'bules') return;
+        progress.bulesWait = wait;
+        onProgress();
+      },
+    });
     requestSignal.throwIfAborted();
     progress.lookups[source]++;
     return result;

@@ -168,11 +168,15 @@ function createQueue({ store, search, delivery, guild, owner }) {
       await delivery.begin(job, actor, signal);
       const pages = captureReplies(search,guild.id,!job.refreshReplies);
       let last = Date.now();
+      let lastWaitNotice = -Infinity;
       let updating = false;
       const maybeUpdate = () => {
-        if (updating || Date.now() - last <= 30000) return;
+        const now = Date.now();
+        const showWait = job.replies?.bulesWait?.until - now >= 5000 && now - lastWaitNotice >= 30000;
+        if (updating || (!showWait && now - last <= 30000)) return;
         updating = true;
-        last = Date.now();
+        last = now;
+        if (showWait) lastWaitNotice = now;
         job.elapsedMs = elapsed();
         save(job);
         updatePromise = delivery.update(job).catch(() => {}).finally(() => { updating = false; });

@@ -105,6 +105,11 @@ test('429 shrinks the gate, ignores stale success and retries on Bules after the
   await Promise.all([a,c]);
   assert.ok(performance.now()-start>=78);
   assert.deepEqual(calls,['400','401','402','401','403']);
+  assert.equal(search.bulesReplyConcurrency,1);
+  // Two successful reads after the 429 do not immediately restore five workers.
+  for (let n=0;n<18;n++) await get(500+n);
+  assert.equal(search.bulesReplyConcurrency,2);
+  for (let n=0;n<60;n++) await get(600+n);
   assert.equal(search.bulesReplyConcurrency,5);
 });
 

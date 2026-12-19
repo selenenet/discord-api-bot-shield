@@ -236,6 +236,21 @@ test('running progress distinguishes reuse, original lookups and the current lay
   assert.doesNotMatch(replyProgress({state:'done',replies}),/还剩约|复用|获取失败/);
 });
 
+test('Bules cooldown explains the wait without a misleading ETA or stale final notice',()=>{
+  const replies={level:1,resolved:260,total:538,cached:0,embedded:0,missing:2,lookups:{bules:260},rate:2,
+    bulesWait:{busy:true,until:Date.now()+35000}};
+  const running=()=>replyProgress({state:'running',replies});
+  assert.match(running(),/260\/538（2 条获取失败）/);
+  assert.match(running(),/Bules 网关繁忙，<t:\d+:R>自动重试/);
+  assert.doesNotMatch(running(),/还剩约/);
+  replies.bulesWait.busy=false;
+  assert.match(running(),/Bules 触发限流/);
+  assert.doesNotMatch(replyProgress({state:'done',replies}),/自动重试/);
+  replies.bulesWait.until=Date.now()-1;
+  assert.doesNotMatch(running(),/自动重试/);
+  assert.match(running(),/还剩约/);
+});
+
 test('legacy reference IDs must pass a fresh root check before any expansion',async t=>{
   const {store}=fixture(t);
   const job={id:'legacy',userId:user,index:0,count:0,scopes:[{channelId:parent}]};

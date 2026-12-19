@@ -136,18 +136,21 @@ function replyProgress(job) {
   const r = job.replies;
   if (!r) return '';
   const running = job.state === 'running';
-  if (!r.level) return running ? '\n正在核对旧版引用关系' : '';
+  const wait = running && r.bulesWait?.until > Date.now() ? r.bulesWait : null;
+  const notice = wait ? '\nBules ' + (wait.busy ? '网关繁忙' : '触发限流') +
+    '，<t:' + Math.ceil(wait.until/1000) + ':R>自动重试' : '';
+  if (!r.level) return running ? '\n正在核对旧版引用关系' + notice : '';
   const heading = running ? '第 ' + r.level + ' 层：' + (r.level > 1 ? '累计 ' : '') : '引用原文：';
   let text = '\n' + heading + r.resolved + '/' + r.total + (r.missing ? '（' + r.missing + ' 条获取失败）' : '');
   if (running && r.lookups) {
     text += '\n复用 ' + (r.cached+r.embedded) + '，单查 ' + Object.values(r.lookups).reduce((a,b)=>a+b,0);
-    if (r.rate > 0 && r.total > r.resolved) {
+    if (!wait && r.rate > 0 && r.total > r.resolved) {
       const seconds = Math.ceil((r.total-r.resolved)/r.rate);
       text += '，约 ' + r.rate.toFixed(1) + ' 条/秒，还剩约 ' +
         (seconds >= 60 ? Math.ceil(seconds/60) + ' 分钟' : seconds + ' 秒');
     }
   }
-  return text;
+  return text + notice;
 }
 function duration(ms) {
   const seconds = Math.floor(ms / 1000);
